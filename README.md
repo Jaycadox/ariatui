@@ -11,7 +11,7 @@ It provides:
 - pause, resume, cancel, purge, and add-by-URL controls
 - queue reordering and pause-all/resume-all controls
 - numbered download batches with a queue that holds later batches back
-- scheduled or manual global speed limits
+- scheduled or manual global speed limits, with one plan for every day or a separate plan per weekday
 - usual-speed-aware ETA projections for scheduled limits
 - regex-based download routing rules
 - Discord webhook notifications
@@ -146,7 +146,11 @@ Default listener:
 http://0.0.0.0:39123
 ```
 
-Browser login uses a 4-digit PIN approved from the terminal UI. After that, the browser keeps a signed session cookie.
+Browser login uses a 4-digit PIN approved from the terminal UI, the CLI (`ariatui web pairing approve PIN`), or an already signed-in browser's Access page. After that, the browser keeps a signed session cookie.
+
+The web UI is a single-page app built with Preact and htm as plain ES modules, so there is no build step: the files in `src/web/ui/` are embedded into the binary and served with content-hashed URLs. State streams to the browser over server-sent events, and every form validates and previews as you type (speeds, links and their resolved filename and destination, folder rules, webhooks, listener settings) and saves itself once valid.
+
+The Speed page edits the weekly schedule by painting: pick a speed "brush", then drag across hours (and, in per-day mode, across days). Each day can be copied to others with a live preview, and changes can be undone with Ctrl+Z.
 
 ## Firefox Extension
 

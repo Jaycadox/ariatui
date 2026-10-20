@@ -141,9 +141,18 @@ ariatui speed mode scheduled --json
 ariatui schedule show --json
 ariatui schedule set-range --from 8 --to 18 --limit '10 MiB/s' --json
 ariatui schedule clear --json
+
+# Separate plans per weekday
+ariatui schedule per-day on --json
+ariatui schedule set-range --day mon --from 9 --to 17 --limit 1M --json
+ariatui schedule copy --from mon --to tue,wed,thu,fri --json
+ariatui schedule show --day sat --json
+ariatui schedule per-day off --json
 ```
 
 `schedule set` accepts exactly 24 comma-separated hourly values. Each value can be a speed or `unlimited`.
+
+Without `--day`, `show`, `set`, `set-range`, and `clear` act on the every-day plan. With `--day mon|tue|…|sun` they act on that weekday's plan, which only applies while `per-day` is on. Turning per-day off keeps the weekday plans for later. `schedule show --json` also returns `per_day` and `weekly_limits_bps` (Monday first).
 
 ## Routing
 

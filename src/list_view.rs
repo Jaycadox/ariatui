@@ -31,16 +31,6 @@ impl CurrentFilter {
             Self::Held => "held",
         }
     }
-
-    pub fn from_query(value: &str) -> Self {
-        match value {
-            "active" => Self::Active,
-            "waiting" => Self::Waiting,
-            "paused" => Self::Paused,
-            "held" => Self::Held,
-            _ => Self::All,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,17 +65,6 @@ impl CurrentSort {
             Self::Eta => "eta",
         }
     }
-
-    pub fn from_query(value: &str) -> Self {
-        match value {
-            "batch" => Self::Batch,
-            "name" => Self::Name,
-            "progress" => Self::Progress,
-            "speed" => Self::Speed,
-            "eta" => Self::Eta,
-            _ => Self::Queue,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,15 +93,6 @@ impl HistoryFilter {
             Self::Removed => "removed",
         }
     }
-
-    pub fn from_query(value: &str) -> Self {
-        match value {
-            "complete" => Self::Complete,
-            "error" => Self::Error,
-            "removed" => Self::Removed,
-            _ => Self::All,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,15 +119,6 @@ impl HistorySort {
             Self::Name => "name",
             Self::Size => "size",
             Self::Status => "status",
-        }
-    }
-
-    pub fn from_query(value: &str) -> Self {
-        match value {
-            "name" => Self::Name,
-            "size" => Self::Size,
-            "status" => Self::Status,
-            _ => Self::Recent,
         }
     }
 }

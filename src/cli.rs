@@ -261,11 +261,18 @@ pub enum ModeArg {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum ScheduleCommands {
-    Show,
+    Show {
+        /// Show one weekday's per-day plan instead of the every-day plan.
+        #[arg(long)]
+        day: Option<WeekdayArg>,
+    },
     /// Replace all 24 hourly limits with a comma-separated list.
     Set {
         #[arg(value_delimiter = ',', num_args = 24)]
         limits: Vec<String>,
+        /// Edit one weekday's per-day plan instead of the every-day plan.
+        #[arg(long)]
+        day: Option<WeekdayArg>,
     },
     /// Set an hour range (0-23, end exclusive; a wrapped range is allowed).
     SetRange {
@@ -275,8 +282,48 @@ pub enum ScheduleCommands {
         to: u8,
         #[arg(long)]
         limit: String,
+        /// Edit one weekday's per-day plan instead of the every-day plan.
+        #[arg(long)]
+        day: Option<WeekdayArg>,
     },
-    Clear,
+    Clear {
+        /// Clear one weekday's per-day plan instead of the every-day plan.
+        #[arg(long)]
+        day: Option<WeekdayArg>,
+    },
+    /// Use a separate plan for each weekday (on) or one plan for every day (off).
+    PerDay { state: OnOffArg },
+    /// Copy one weekday's per-day plan onto other weekdays.
+    Copy {
+        #[arg(long)]
+        from: WeekdayArg,
+        #[arg(long, value_delimiter = ',', required = true)]
+        to: Vec<WeekdayArg>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum WeekdayArg {
+    Mon,
+    Tue,
+    Wed,
+    Thu,
+    Fri,
+    Sat,
+    Sun,
+}
+
+impl WeekdayArg {
+    /// 0 is Monday.
+    pub fn index(self) -> u8 {
+        self as u8
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum OnOffArg {
+    On,
+    Off,
 }
 
 #[derive(Debug, Clone, Subcommand)]

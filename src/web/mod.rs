@@ -1,4 +1,5 @@
 pub mod server;
+pub mod ui;
 
 use std::{
     net::IpAddr,

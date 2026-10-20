@@ -656,41 +656,68 @@ async fn speed(format: OutputFormat, client: &Client, command: SpeedCommands) ->
 }
 
 async fn schedule(format: OutputFormat, client: &Client, command: ScheduleCommands) -> Result<()> {
-    let mut limits = client
-        .snapshot()
-        .await?
-        .scheduler
-        .schedule_limits_bps
-        .to_vec();
+    let scheduler = client.snapshot().await?.scheduler;
+    let plan_for = |day: Option<WeekdayArg>| match day {
+        Some(day) => scheduler
+            .weekly_limits_bps
+            .get(day.index() as usize)
+            .copied()
+            .unwrap_or(scheduler.daily_limits_bps)
+            .to_vec(),
+        None => scheduler.daily_limits_bps.to_vec(),
+    };
+    let set = |limits_bps: Vec<Option<u64>>, day: Option<WeekdayArg>| ApiRequest::SetSchedule {
+        limits_bps,
+        weekday: day.map(WeekdayArg::index),
+    };
     match command {
-        ScheduleCommands::Show => emit(
-            format,
-            "schedule.show",
-            json!({"limits_bps":limits}),
-            limits
+        ScheduleCommands::Show { day } => {
+            let limits = plan_for(day);
+            let weekly = scheduler
+                .weekly_limits_bps
                 .iter()
-                .enumerate()
-                .map(|(h, v)| format!("{h:02}:00  {}", fmt_limit(*v)))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        ),
-        ScheduleCommands::Set { limits: values } => {
-            limits = values
+                .map(|day| day.to_vec())
+                .collect::<Vec<_>>();
+            emit(
+                format,
+                "schedule.show",
+                json!({"limits_bps":limits,"per_day":scheduler.per_day,"weekly_limits_bps":weekly}),
+                format!(
+                    "Plan: {}\n{}",
+                    if scheduler.per_day {
+                        "per day"
+                    } else {
+                        "every day"
+                    },
+                    limits
+                        .iter()
+                        .enumerate()
+                        .map(|(h, v)| format!("{h:02}:00  {}", fmt_limit(*v)))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                ),
+            )
+        }
+        ScheduleCommands::Set {
+            limits: values,
+            day,
+        } => {
+            let limits = values
                 .iter()
                 .map(|v| units::parse_limit(v))
                 .collect::<Result<Vec<_>>>()?;
-            simple_mutation(
-                format,
-                client,
-                ApiRequest::SetSchedule { limits_bps: limits },
-                "Schedule replaced.",
-            )
-            .await
+            simple_mutation(format, client, set(limits, day), "Schedule replaced.").await
         }
-        ScheduleCommands::SetRange { from, to, limit } => {
+        ScheduleCommands::SetRange {
+            from,
+            to,
+            limit,
+            day,
+        } => {
             if from > 23 || to > 23 {
                 bail!("hours must be between 0 and 23");
             }
+            let mut limits = plan_for(day);
             let value = units::parse_limit(&limit)?;
             let mut h = from;
             loop {
@@ -703,25 +730,69 @@ async fn schedule(format: OutputFormat, client: &Client, command: ScheduleComman
                     break;
                 }
             }
-            simple_mutation(
-                format,
-                client,
-                ApiRequest::SetSchedule { limits_bps: limits },
-                "Schedule range updated.",
-            )
-            .await
+            simple_mutation(format, client, set(limits, day), "Schedule range updated.").await
         }
-        ScheduleCommands::Clear => {
+        ScheduleCommands::Clear { day } => {
             simple_mutation(
                 format,
                 client,
-                ApiRequest::SetSchedule {
-                    limits_bps: vec![None; 24],
-                },
+                set(vec![None; 24], day),
                 "Schedule cleared to unlimited.",
             )
             .await
         }
+        ScheduleCommands::PerDay { state } => {
+            let per_day = state == OnOffArg::On;
+            simple_mutation(
+                format,
+                client,
+                ApiRequest::SetScheduleConfig {
+                    per_day,
+                    daily_bps: scheduler.daily_limits_bps.to_vec(),
+                    weekly_bps: weekly_or_daily(&scheduler),
+                },
+                if per_day {
+                    "Each weekday now follows its own plan."
+                } else {
+                    "Every day now follows the same plan."
+                },
+            )
+            .await
+        }
+        ScheduleCommands::Copy { from, to } => {
+            let mut weekly = weekly_or_daily(&scheduler);
+            let source = weekly[from.index() as usize].clone();
+            for day in to {
+                weekly[day.index() as usize] = source.clone();
+            }
+            simple_mutation(
+                format,
+                client,
+                ApiRequest::SetScheduleConfig {
+                    per_day: scheduler.per_day,
+                    daily_bps: scheduler.daily_limits_bps.to_vec(),
+                    weekly_bps: weekly,
+                },
+                "Schedule copied.",
+            )
+            .await
+        }
+    }
+}
+
+/// The stored per-day plan, or seven copies of the every-day plan when a
+/// daemon predating per-day plans did not report one.
+fn weekly_or_daily(
+    scheduler: &crate::daemon::snapshot::SchedulerSnapshot,
+) -> Vec<Vec<Option<u64>>> {
+    if scheduler.weekly_limits_bps.len() == 7 {
+        scheduler
+            .weekly_limits_bps
+            .iter()
+            .map(|day| day.to_vec())
+            .collect()
+    } else {
+        vec![scheduler.daily_limits_bps.to_vec(); 7]
     }
 }
 

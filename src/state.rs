@@ -49,6 +49,10 @@ pub struct PersistedState {
     pub usual_internet_speed: String,
     pub remembered_cancel_behavior: CancelBehaviorPreference,
     pub schedule: Vec<String>,
+    /// When true, `weekly_schedule` (Monday first) replaces `schedule`.
+    pub schedule_per_day: bool,
+    /// Either empty (never configured) or seven days of 24 hourly limits.
+    pub weekly_schedule: Vec<Vec<String>>,
     pub queue_slots: u8,
     pub default_download_dir: String,
     pub download_rules: Vec<DownloadRoutingRule>,
@@ -73,6 +77,8 @@ impl Default for PersistedState {
             usual_internet_speed: "unlimited".into(),
             remembered_cancel_behavior: CancelBehaviorPreference::Ask,
             schedule: vec!["unlimited".into(); 24],
+            schedule_per_day: false,
+            weekly_schedule: Vec::new(),
             queue_slots: DEFAULT_QUEUE_SLOTS,
             default_download_dir: "~/Downloads".into(),
             download_rules: vec![DownloadRoutingRule {
@@ -130,15 +136,32 @@ impl PersistedState {
         units::parse_limit(&self.usual_internet_speed)
     }
 
-    pub fn schedule_bps(&self) -> Result<[Option<u64>; 24]> {
-        let parsed: Vec<Option<u64>> = self
-            .schedule
+    pub fn schedule_bps(&self) -> Result<DayLimits> {
+        parse_day(&self.schedule)
+    }
+
+    /// The stored per-day plan, Monday first. An unconfigured plan starts as
+    /// a copy of the every-day schedule.
+    pub fn weekly_schedule_bps(&self) -> Result<WeeklyLimits> {
+        if self.weekly_schedule.is_empty() {
+            return Ok([self.schedule_bps()?; 7]);
+        }
+        let days: Vec<DayLimits> = self
+            .weekly_schedule
             .iter()
-            .map(|value| units::parse_limit(value))
+            .map(|day| parse_day(day))
             .collect::<Result<Vec<_>>>()?;
-        parsed
-            .try_into()
-            .map_err(|_| color_eyre::eyre::eyre!("schedule must contain 24 entries"))
+        days.try_into()
+            .map_err(|_| color_eyre::eyre::eyre!("weekly schedule must contain 7 days"))
+    }
+
+    /// The plan that actually applies to each weekday, Monday first.
+    pub fn effective_week_bps(&self) -> Result<WeeklyLimits> {
+        if self.schedule_per_day {
+            self.weekly_schedule_bps()
+        } else {
+            Ok([self.schedule_bps()?; 7])
+        }
     }
 
     pub fn torrent_prioritize_piece_value(&self) -> Result<Option<String>> {
@@ -163,6 +186,10 @@ impl PersistedState {
         self.manual_limit_bps()?;
         self.usual_internet_speed_bps()?;
         self.schedule_bps()?;
+        if !self.weekly_schedule.is_empty() && self.weekly_schedule.len() != 7 {
+            bail!("weekly schedule must contain exactly 7 days");
+        }
+        self.weekly_schedule_bps()?;
         validate_rules(&self.default_download_dir, &self.download_rules)?;
         validate_discord_webhook_url(&self.discord_webhook_url)?;
         let _ = validate_ping_id(self.webhook_ping_mode, Some(&self.webhook_ping_id))?;
@@ -178,6 +205,25 @@ impl PersistedState {
 }
 
 pub const DEFAULT_QUEUE_SLOTS: u8 = 3;
+
+/// Hourly limits for one day; `None` is unlimited.
+pub type DayLimits = [Option<u64>; 24];
+/// Hourly limits for a week, Monday first.
+pub type WeeklyLimits = [DayLimits; 7];
+
+fn parse_day(values: &[String]) -> Result<DayLimits> {
+    let parsed: Vec<Option<u64>> = values
+        .iter()
+        .map(|value| units::parse_limit(value))
+        .collect::<Result<Vec<_>>>()?;
+    parsed
+        .try_into()
+        .map_err(|_| color_eyre::eyre::eyre!("schedule must contain 24 entries"))
+}
+
+pub fn format_day(limits: &[Option<u64>]) -> Vec<String> {
+    limits.iter().copied().map(units::format_limit).collect()
+}
 
 pub fn validate_queue_slots(value: u8) -> Result<u8> {
     if !(MIN_QUEUE_SLOTS..=MAX_QUEUE_SLOTS).contains(&value) {
@@ -220,6 +266,26 @@ mod tests {
     #[test]
     fn default_state_is_valid() {
         PersistedState::default().validate().expect("valid");
+    }
+
+    #[test]
+    fn weekly_schedule_defaults_to_the_every_day_plan() {
+        let mut state = PersistedState {
+            schedule: (0..24).map(|i| format!("{}K", i + 1)).collect(),
+            ..PersistedState::default()
+        };
+        assert_eq!(state.weekly_schedule_bps().unwrap()[6][3], Some(4 * 1024));
+
+        let mut weekly = vec![state.schedule.clone(); 7];
+        weekly[2][0] = "unlimited".into();
+        state.weekly_schedule = weekly;
+        assert_eq!(state.effective_week_bps().unwrap()[2][0], Some(1024));
+        state.schedule_per_day = true;
+        assert_eq!(state.effective_week_bps().unwrap()[2][0], None);
+        state.validate().expect("valid");
+
+        state.weekly_schedule.pop();
+        assert!(state.validate().is_err(), "six days is invalid");
     }
 
     #[test]

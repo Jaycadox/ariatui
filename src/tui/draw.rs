@@ -254,7 +254,17 @@ fn draw_scheduler(frame: &mut Frame<'_>, area: Rect, app: &UiApp) {
         ])
         .split(area);
     let summary = Paragraph::new(Text::from(vec![
-        Line::from(format!("  Mode: {:?}", app.snapshot.scheduler.mode)),
+        Line::from(format!(
+            "  Mode: {:?} · Plan: {}",
+            app.snapshot.scheduler.mode,
+            match app.edited_schedule_weekday() {
+                Some(day) => format!(
+                    "{} (per day; edit other days in the web UI or CLI)",
+                    crate::schedule::WEEKDAY_NAMES[usize::from(day).min(6)]
+                ),
+                None => "every day".into(),
+            }
+        )),
         Line::from(format!(
             "{}Manual limit: {}",
             if app.schedule_index == 0 { "> " } else { "  " },

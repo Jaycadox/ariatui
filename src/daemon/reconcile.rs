@@ -36,7 +36,7 @@ use crate::{
     schedule,
     speed::RollingSpeedTracker,
     state::validate_torrent_size_mib,
-    state::{validate_queue_batch, validate_queue_slots},
+    state::{format_day, validate_queue_batch, validate_queue_slots},
     torrent_engine::TorrentEngine,
     units, web,
     webhook::{
@@ -383,8 +383,12 @@ impl DaemonState {
             schedule_limits_bps: resolved.schedule_limits_bps,
             effective_limit_bps: resolved.effective_limit_bps,
             current_hour: resolved.current_hour,
+            current_weekday: resolved.current_weekday,
             next_change_at_local: resolved.next_change_at_local,
             remembered_cancel_behavior: state.remembered_cancel_behavior,
+            per_day: resolved.per_day,
+            daily_limits_bps: resolved.daily_limits_bps,
+            weekly_limits_bps: resolved.weekly_limits_bps.to_vec(),
         };
         snapshot.torrents = TorrentSettingsSnapshot {
             mode: state.torrent_streaming_mode,
@@ -1160,13 +1164,53 @@ impl DaemonState {
                 drop(state);
                 self.perform_refresh().await?;
             }
-            crate::daemon::ApiRequest::SetSchedule { limits_bps } => {
+            crate::daemon::ApiRequest::SetSchedule {
+                limits_bps,
+                weekday,
+            } => {
                 if limits_bps.len() != 24 {
                     return Err(eyre!("schedule must contain 24 entries"));
                 }
                 let mut state = self.app.state.write().await;
-                state.schedule = limits_bps.into_iter().map(units::format_limit).collect();
-                state.save(&self.app.paths.state_file)?;
+                let mut next = state.clone();
+                match weekday {
+                    None => next.schedule = format_day(&limits_bps),
+                    Some(day) if day < 7 => {
+                        let mut weekly = next
+                            .weekly_schedule_bps()?
+                            .iter()
+                            .map(|limits| format_day(limits))
+                            .collect::<Vec<_>>();
+                        weekly[day as usize] = format_day(&limits_bps);
+                        next.weekly_schedule = weekly;
+                    }
+                    Some(_) => return Err(eyre!("weekday must be between 0 (Mon) and 6 (Sun)")),
+                }
+                next.save(&self.app.paths.state_file)?;
+                *state = next;
+                drop(state);
+                self.perform_refresh().await?;
+            }
+            crate::daemon::ApiRequest::SetScheduleConfig {
+                per_day,
+                daily_bps,
+                weekly_bps,
+            } => {
+                if daily_bps.len() != 24
+                    || weekly_bps.len() != 7
+                    || weekly_bps.iter().any(|day| day.len() != 24)
+                {
+                    return Err(eyre!(
+                        "schedule needs 24 daily entries and 7 days of 24 entries"
+                    ));
+                }
+                let mut state = self.app.state.write().await;
+                let mut next = state.clone();
+                next.schedule_per_day = per_day;
+                next.schedule = format_day(&daily_bps);
+                next.weekly_schedule = weekly_bps.iter().map(|day| format_day(day)).collect();
+                next.save(&self.app.paths.state_file)?;
+                *state = next;
                 drop(state);
                 self.perform_refresh().await?;
             }

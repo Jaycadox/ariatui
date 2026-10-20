@@ -209,6 +209,13 @@ impl UiApp {
         ranges
     }
 
+    /// The weekday the scheduler tab edits: today when each weekday has its
+    /// own plan, otherwise none (the every-day plan).
+    pub fn edited_schedule_weekday(&self) -> Option<u8> {
+        let scheduler = &self.snapshot.scheduler;
+        scheduler.per_day.then_some(scheduler.current_weekday)
+    }
+
     pub fn selected_schedule_range(&self) -> Option<ScheduleRange> {
         if self.schedule_index < 2 {
             None
@@ -784,8 +791,11 @@ impl UiApp {
                         for entry in limits.iter_mut().take(end_hour).skip(start_hour) {
                             *entry = limit_bps;
                         }
-                        self.issue(ApiRequest::SetSchedule { limits_bps: limits })
-                            .await?;
+                        self.issue(ApiRequest::SetSchedule {
+                            limits_bps: limits,
+                            weekday: self.edited_schedule_weekday(),
+                        })
+                        .await?;
                         self.modal = None;
                     }
                 }
@@ -1020,8 +1030,11 @@ impl UiApp {
             {
                 *entry = limit_bps;
             }
-            self.issue(ApiRequest::SetSchedule { limits_bps: limits })
-                .await?;
+            self.issue(ApiRequest::SetSchedule {
+                limits_bps: limits,
+                weekday: self.edited_schedule_weekday(),
+            })
+            .await?;
         }
         Ok(())
     }

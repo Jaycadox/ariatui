@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, Duration, Local, Timelike};
+use chrono::{DateTime, Datelike, Duration, Local, Timelike};
 
 use crate::daemon::{DownloadItem, DownloadStatus, QueueBatchTarget, Snapshot};
 use crate::state::ManualOrScheduled;
@@ -78,10 +78,8 @@ impl CapacityModel {
             // useful evidence; utilization below preserves measured overhead.
             snapshot
                 .scheduler
-                .schedule_limits_bps
-                .iter()
+                .all_effective_limits()
                 .flatten()
-                .copied()
                 .max()
                 .map(|limit| limit as f64)
                 .unwrap_or(observed)
@@ -181,7 +179,7 @@ pub(crate) fn project_scheduled_eta(
     let batch_order = projected_batch_order(snapshot, &downloads);
     let slots = usize::from(snapshot.queue.slots.max(1));
     let mut elapsed_seconds = 0.0f64;
-    let mut hour = now.hour() as usize;
+    let (mut weekday, mut hour) = projected_slot(now, 0.0);
     let seconds_past_hour = now.minute() as f64 * 60.0
         + now.second() as f64
         + now.nanosecond() as f64 / 1_000_000_000.0;
@@ -201,11 +199,10 @@ pub(crate) fn project_scheduled_eta(
             return None;
         }
 
-        let aggregate_speed =
-            capacity.speed_for_limit(snapshot.scheduler.schedule_limits_bps[hour]);
+        let aggregate_speed = capacity.speed_for_limit(snapshot.scheduler.limit_at(weekday, hour));
         if aggregate_speed <= EPSILON {
             elapsed_seconds += seconds_until_boundary;
-            hour = projected_hour(now, elapsed_seconds);
+            (weekday, hour) = projected_slot(now, elapsed_seconds);
             seconds_until_boundary = 3600.0;
             continue;
         }
@@ -302,7 +299,7 @@ pub(crate) fn project_scheduled_eta(
         if hit_boundary {
             // Derive the next local hour from an absolute instant. This handles
             // daylight-saving skipped and repeated hours correctly.
-            hour = projected_hour(now, elapsed_seconds);
+            (weekday, hour) = projected_slot(now, elapsed_seconds);
             seconds_until_boundary = 3600.0;
         } else {
             seconds_until_boundary -= phase_duration;
@@ -361,9 +358,14 @@ fn round_speed(speed_bps: f64) -> u64 {
     speed_bps.round().max(0.0) as u64
 }
 
-fn projected_hour(now: DateTime<Local>, elapsed_seconds: f64) -> usize {
+/// The `(weekday, hour)` schedule slot `elapsed_seconds` after `now`; 0 is Monday.
+fn projected_slot(now: DateTime<Local>, elapsed_seconds: f64) -> (usize, usize) {
     let millis = (elapsed_seconds * 1_000.0).round().min(i64::MAX as f64) as i64;
-    (now + Duration::milliseconds(millis)).hour() as usize
+    let at = now + Duration::milliseconds(millis);
+    (
+        at.weekday().num_days_from_monday() as usize,
+        at.hour() as usize,
+    )
 }
 
 fn median(values: &[f64]) -> f64 {
@@ -442,6 +444,7 @@ mod tests {
             current_hour: 0,
             next_change_at_local: "00:00".into(),
             remembered_cancel_behavior: CancelBehaviorPreference::Ask,
+            ..SchedulerSnapshot::default()
         };
         snapshot.queue = QueueSnapshot {
             slots,
@@ -470,6 +473,34 @@ mod tests {
         assert_eq!(projection.eta_seconds, 17);
         assert_eq!(projection.phases.len(), 2);
         assert_eq!(projection.phases[1].projected_item_speed_bps, 200);
+    }
+
+    #[test]
+    fn per_day_plans_switch_at_midnight() {
+        // 2026-04-09 is a Thursday; Friday (index 4) is faster after midnight.
+        let now = Local.with_ymd_and_hms(2026, 4, 9, 23, 59, 59).unwrap();
+        let selected = item(
+            "overnight",
+            300,
+            100,
+            DownloadStatus::Active,
+            Some(0),
+            false,
+        );
+        let mut snapshot = snapshot_with(
+            Some(100),
+            Some(400),
+            [Some(100); 24],
+            1,
+            Some(QueueBatchTarget::Number(0)),
+            vec![selected.clone()],
+        );
+        let mut weekly = vec![[Some(100); 24]; 7];
+        weekly[4][0] = Some(400);
+        snapshot.scheduler.weekly_limits_bps = weekly;
+        snapshot.scheduler.per_day = true;
+        let projection = project_scheduled_eta(now, &snapshot, &selected).unwrap();
+        assert_eq!(projection.phases[1].projected_item_speed_bps, 400);
     }
 
     #[test]

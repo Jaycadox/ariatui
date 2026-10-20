@@ -39,11 +39,6 @@ impl QueueBatchTarget {
             Self::Unassigned => None,
         }
     }
-
-    /// Parses `"7"`, `"unassigned"`, or `""` (unassigned) into a batch target.
-    pub fn from_token(token: &str) -> Option<Self> {
-        crate::state::parse_queue_batch_token(token).map(Self::of)
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -132,11 +127,35 @@ pub struct SchedulerSnapshot {
     pub mode: ManualOrScheduled,
     pub manual_limit_bps: Option<u64>,
     pub usual_internet_speed_bps: Option<u64>,
+    /// Today's effective hourly plan.
     pub schedule_limits_bps: [Option<u64>; 24],
     pub effective_limit_bps: Option<u64>,
     pub current_hour: u8,
+    /// 0 is Monday.
+    pub current_weekday: u8,
     pub next_change_at_local: String,
     pub remembered_cancel_behavior: CancelBehaviorPreference,
+    /// Whether `weekly_limits_bps` applies instead of `daily_limits_bps`.
+    pub per_day: bool,
+    /// The every-day plan.
+    pub daily_limits_bps: [Option<u64>; 24],
+    /// The stored per-day plan, Monday first.
+    pub weekly_limits_bps: Vec<[Option<u64>; 24]>,
+}
+
+impl SchedulerSnapshot {
+    /// The scheduled limit for an hour of a weekday (0 is Monday).
+    pub fn limit_at(&self, weekday: usize, hour: usize) -> Option<u64> {
+        match self.weekly_limits_bps.get(weekday) {
+            Some(day) if self.per_day => day[hour],
+            _ => self.schedule_limits_bps[hour],
+        }
+    }
+
+    /// Every hourly limit that can apply during the week.
+    pub fn all_effective_limits(&self) -> impl Iterator<Item = Option<u64>> + '_ {
+        (0..7).flat_map(move |day| (0..24).map(move |hour| self.limit_at(day, hour)))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -385,8 +404,18 @@ pub enum ApiRequest {
     SetUsualInternetSpeed {
         limit_bps: Option<u64>,
     },
+    /// Replaces one day's plan: the every-day plan when `weekday` is absent,
+    /// otherwise that weekday (0 is Monday) of the per-day plan.
     SetSchedule {
         limits_bps: Vec<Option<u64>>,
+        #[serde(default)]
+        weekday: Option<u8>,
+    },
+    /// Replaces the whole schedule configuration at once.
+    SetScheduleConfig {
+        per_day: bool,
+        daily_bps: Vec<Option<u64>>,
+        weekly_bps: Vec<Vec<Option<u64>>>,
     },
     SetDownloadRouting {
         default_download_dir: String,
@@ -478,6 +507,10 @@ impl Snapshot {
                 effective_limit_bps: None,
                 current_hour: 0,
                 next_change_at_local: "01:00".into(),
+                current_weekday: 0,
+                per_day: false,
+                daily_limits_bps: [None; 24],
+                weekly_limits_bps: vec![[None; 24]; 7],
                 remembered_cancel_behavior: CancelBehaviorPreference::Ask,
             },
             torrents: TorrentSettingsSnapshot::default(),
@@ -522,6 +555,10 @@ impl Default for SchedulerSnapshot {
             effective_limit_bps: None,
             current_hour: 0,
             next_change_at_local: "01:00".into(),
+            current_weekday: 0,
+            per_day: false,
+            daily_limits_bps: [None; 24],
+            weekly_limits_bps: vec![[None; 24]; 7],
             remembered_cancel_behavior: CancelBehaviorPreference::Ask,
         }
     }
