@@ -1,33 +1,43 @@
 {
   "manifest_version": 3,
-  "name": "AriatUI Download Via",
-  "version": "0.1.0",
-  "description": "Send link downloads to local or remote AriatUI instances from Firefox.",
+  "name": "AriaTUI",
+  "version": "0.2.0",
+  "description": "Send links, media, and magnets to a local or remote AriaTUI.",
   "icons": {
     "48": "icons/ariatui-48.svg",
     "96": "icons/ariatui-96.svg"
   },
   "action": {
-    "default_title": "AriatUI Remotes",
+    "default_title": "Download with AriaTUI",
+    "default_popup": "popup.html",
     "default_icon": {
       "48": "icons/ariatui-48.svg",
       "96": "icons/ariatui-96.svg"
     }
   },
   "background": {
-    "scripts": [
-      "background.js"
-    ]
+    "scripts": ["background.js"],
+    "type": "module"
   },
   "options_ui": {
     "page": "options.html",
     "open_in_tab": true
   },
   "permissions": [
-    "cookies",
     "contextMenus",
-    "tabs",
-    "storage"
+    "cookies",
+    "notifications",
+    "storage",
+    "tabs"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "http://[::1]/*"
+  ],
+  "optional_host_permissions": [
+    "http://*/*",
+    "https://*/*"
   ],
   "browser_specific_settings": {
     "gecko": {

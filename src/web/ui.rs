@@ -24,9 +24,16 @@ use super::server::{
     prepare_download_submission,
 };
 use crate::{
-    daemon::{ApiRequest, DownloadStatus, QueueBatchTarget, SharedDaemonState, Snapshot},
+    daemon::{
+        ApiPayload, ApiRequest, DownloadStatus, QueueBatchTarget, SharedDaemonState, Snapshot,
+        reconcile::validate_download_filename,
+    },
+    download_uri::{DownloadUriKind, classify_download_uri, magnet_display_name},
     eta::{ProjectionPhaseEnd, project_scheduled_eta},
-    routing::{DownloadRoutingRule, describe_directory_input, match_rule, validate_rule},
+    routing::{
+        DownloadRoutingRule, describe_directory_input, expand_home, match_rule,
+        validate_directory_input, validate_rule,
+    },
     state::{
         CancelBehaviorPreference, ManualOrScheduled, TorrentStreamingMode, validate_queue_batch,
     },
@@ -301,6 +308,9 @@ enum UiAction {
         batch: Option<u32>,
         #[serde(default)]
         filename: Option<String>,
+        /// Overrides the routing rules' folder.
+        #[serde(default)]
+        directory: Option<String>,
     },
     Pause {
         gid: String,
@@ -422,7 +432,11 @@ async fn run_action(state: &SharedDaemonState, action: UiAction) -> Result<Value
             url,
             batch,
             filename,
+            directory,
         } => {
+            let directory = directory
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
             let prepared = prepare_download_submission(state, &url, batch)
                 .await
                 .map_err(IntoResponse::into_response)?;
@@ -441,6 +455,7 @@ async fn run_action(state: &SharedDaemonState, action: UiAction) -> Result<Value
                     url: queued.url,
                     filename: queued.filename,
                     batch: queued.batch,
+                    directory,
                 },
             )
             .await?;
@@ -645,6 +660,17 @@ enum UiPreview {
     },
     /// Where a filename would be saved.
     Route { name: String },
+    /// What the server says about a link: its filename candidates, size, and
+    /// kind, without routing or queueing anything.
+    Link { url: String },
+    /// Where a filename would be saved, optionally into a chosen folder.
+    Destination {
+        name: String,
+        #[serde(default)]
+        directory: Option<String>,
+    },
+    /// Folders worth offering when choosing where a download goes.
+    Directories,
     Webhook {
         discord_webhook_url: String,
         ping_mode: WebhookPingMode,
@@ -808,6 +834,11 @@ async fn run_preview(state: &SharedDaemonState, preview: UiPreview) -> Value {
             }
         }
         UiPreview::Route { name } => route_json(&state.snapshot().await, &name),
+        UiPreview::Link { url } => link_json(state, &url).await,
+        UiPreview::Destination { name, directory } => {
+            destination_json(&state.snapshot().await, &name, directory.as_deref())
+        }
+        UiPreview::Directories => directories_json(&state.snapshot().await),
         UiPreview::Webhook {
             discord_webhook_url,
             ping_mode,
@@ -827,6 +858,117 @@ async fn run_preview(state: &SharedDaemonState, preview: UiPreview) -> Value {
             "url": super::format_listener_url(bind_address.trim(), port.clamp(1, 65535) as u16),
         }),
     }
+}
+
+async fn link_json(state: &SharedDaemonState, url: &str) -> Value {
+    let url = url.trim();
+    let kind = match classify_download_uri(url) {
+        Ok(kind) => kind,
+        Err(error) => return json!({ "ok": false, "error": error.to_string() }),
+    };
+    if matches!(kind, DownloadUriKind::Magnet) {
+        return json!({
+            "ok": true,
+            "kind": "magnet",
+            "remote_filename": magnet_display_name(url),
+        });
+    }
+    match state
+        .execute(ApiRequest::ResolveHttpUrl { url: url.into() })
+        .await
+    {
+        Ok(reply) => match reply.payload {
+            Some(ApiPayload::ResolvedHttpUrl(resolved)) => json!({
+                "ok": true,
+                "kind": if resolved.is_torrent { "torrent" } else { "link" },
+                "url_filename": resolved.url_filename,
+                "remote_filename": resolved.remote_filename,
+                "redirect_filename": resolved.redirect_filename,
+                "final_url": resolved.final_url,
+                "total_bytes": resolved.total_bytes,
+                "content_type": resolved.content_type,
+            }),
+            _ => json!({ "ok": true, "kind": "link", "unresolved": true }),
+        },
+        // The link may still download; aria2 retries what a probe cannot.
+        Err(error) => json!({
+            "ok": true,
+            "kind": "link",
+            "unresolved": true,
+            "warning": error.to_string(),
+        }),
+    }
+}
+
+fn destination_json(snapshot: &Snapshot, name: &str, directory: Option<&str>) -> Value {
+    let name = name.trim();
+    let name_error = error_text(validate_download_filename(name));
+    let directory = directory.map(str::trim).filter(|value| !value.is_empty());
+    let Some(directory) = directory else {
+        let mut routed = route_json(snapshot, if name.is_empty() { "download" } else { name });
+        if let Some(object) = routed.as_object_mut() {
+            if let Some(path) = object.get("destination").and_then(Value::as_str) {
+                let folder = std::path::Path::new(path)
+                    .parent()
+                    .map(|parent| parent.display().to_string())
+                    .unwrap_or_default();
+                object.insert("directory".into(), json!(folder));
+            }
+            object.insert("overridden".into(), json!(false));
+            object.insert("name_error".into(), json!(name_error));
+        }
+        return routed;
+    };
+    match validate_directory_input(directory) {
+        Ok(path) => json!({
+            "name": name,
+            "overridden": true,
+            "directory": path.display().to_string(),
+            "exists": path.is_dir(),
+            "destination": path.join(name).display().to_string(),
+            "name_error": name_error,
+        }),
+        Err(error) => json!({
+            "name": name,
+            "overridden": true,
+            "error": error.to_string(),
+            "name_error": name_error,
+        }),
+    }
+}
+
+fn directories_json(snapshot: &Snapshot) -> Value {
+    let mut seen = std::collections::HashSet::new();
+    let mut entries = Vec::new();
+    let mut push = |path: String, source: &str| {
+        if !path.is_empty() && seen.insert(path.clone()) {
+            entries.push(json!({ "path": path, "source": source }));
+        }
+    };
+    push(
+        expand_home(&snapshot.routing.default_download_dir)
+            .display()
+            .to_string(),
+        "default",
+    );
+    for rule in &snapshot.routing.rules {
+        push(expand_home(&rule.directory).display().to_string(), "rule");
+    }
+    let recent = snapshot
+        .current_downloads
+        .iter()
+        .chain(snapshot.history_downloads.iter())
+        .filter_map(|item| item.primary_path.as_deref())
+        .filter_map(|path| std::path::Path::new(path).parent())
+        .map(|parent| parent.display().to_string())
+        .take(40);
+    for path in recent {
+        push(path, "recent");
+    }
+    json!({
+        "default": expand_home(&snapshot.routing.default_download_dir).display().to_string(),
+        "directories": entries.into_iter().take(16).collect::<Vec<_>>(),
+    })
 }
 
 /// The scheduled-ETA projection behind one download's details.

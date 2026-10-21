@@ -1,20 +1,38 @@
 # Firefox Extension
 
-This directory contains a Firefox-only WebExtension for AriatUI.
+A Firefox-only WebExtension for sending downloads to local or remote AriaTUI instances.
 
-The extension is intentionally thin:
+- **Right-click** a link, image, video, or audio element and choose **Download with AriaTUI**. With more than one remote, pick which one from the submenu.
+- The **toolbar button** opens the same dialog with a field to paste a link or magnet into.
+- The dialog is bundled with the extension, so it opens instantly. The server lookups start the moment you click the menu, while the window is still opening.
+- Press **Enter** to download. The window closes right away. If AriaTUI rejects the download, the dialog reopens with your edits and the reason. **Esc** cancels.
 
-- it stores named remote endpoints
-- it adds those endpoints to the right-click menu
-- it opens AriatUI popup pages on the selected remote
+## The Dialog
 
-It does not manage authentication itself. Sign into each remote web UI in a normal browser tab first, then the extension popups reuse those browser cookies.
+**File name.** The best guess fills the field with its stem selected, so you can type over it. Guesses come from the server's `Content-Disposition`, redirects, filename query parameters (including S3-style `response-content-disposition`), the link address, and the link's text. A content type fills in a missing extension, so "Annual report" plus `application/pdf` becomes `Annual report.pdf`. The other candidates appear as one-click chips.
 
-## Batch Numbers
+**Save to.** By default AriaTUI's folder rules pick the folder. The field shows which folder, and which rule matched, and updates as you rename the file. Type a folder or pick one from the list (the default folder, rule folders, and folders used recently) to override it for this download. **Use folder rules** undoes the override. The full destination path is always shown above the Download button.
 
-AriatUI downloads in batches. Every download carries an optional batch number: lower numbers download first, downloads sharing a number transfer together, and a download with no batch number goes last. Only the batch in play transfers, and at most the configured number of downloads share it, so a long list of links does not all start at once.
+**Batch.** Lower numbers download first, equal numbers download together, and a download with no batch number waits for every numbered batch. A remote's default batch prefills the field.
 
-Give a remote a **Default batch number** in the options page and every link you send to that remote prefills with that batch. Leave it blank to keep sending unassigned downloads that wait until your numbered batches are done. You can still change the number in the popup before confirming.
+## Signing In
+
+The extension talks to AriaTUI's JSON API with a bearer token. It tries, in order:
+
+1. Its own pairing token. Use **Pair with PIN** in the dialog or settings, then approve the PIN in the terminal UI's Web UI tab or with `ariatui web pairing approve <PIN>`.
+2. This browser's web UI session cookie. If you're signed into the remote's web UI in Firefox, the extension uses it automatically.
+
+**Forget pairing** in settings revokes the extension's token on the server.
+
+Remotes on `127.0.0.1`, `localhost`, and `[::1]` work out of the box. For any other host Firefox asks for permission once, when you add the remote or from the dialog.
+
+## Settings
+
+Open them from the gear in the dialog, the toolbar button's context menu, or `about:addons`.
+
+- **Remotes:** name, address, and default batch, with a live connection status for each.
+- **Skip the dialog:** queue straight from the menu with the detected name and the folder rules' choice. The dialog still opens if a remote needs attention.
+- **Notify when queued:** a system notification naming the file and folder. Click it to open the web UI.
 
 ## Temporary Load
 
@@ -44,7 +62,7 @@ For Firefox Nightly or Developer Edition, the practical local-install flow is:
 The build script prints the exact output path, usually:
 
 ```text
-dist/download-via-ariatui-0.1.0.xpi
+dist/download-via-ariatui-0.2.0.xpi
 ```
 
 That install survives browser and system restarts.
@@ -66,16 +84,8 @@ When you change the extension:
 1. Rebuild the `.xpi`.
 2. Reinstall it from `about:addons`.
 
-## Use It
-
-1. Open the extension options page.
-2. Save a local or remote AriatUI base URL such as `http://127.0.0.1:39123`.
-3. Open that remote’s web UI and sign in normally.
-4. Right-click a link in Firefox and choose `Download via AriatUI`.
-5. The extension opens a remote AriatUI popup that either queues immediately or shows the filename chooser on the AriatUI side.
-
 ## Notes
 
-- Remotes are stored only in browser extension storage.
-- The extension launches the browser-facing `/extension/add` route on the chosen AriatUI remote.
-- Raw `http://` remotes are supported, but pairing and session traffic are visible to the network unless you use a trusted path or external TLS.
+- Remotes, tokens, and preferences are stored only in extension storage.
+- The UI uses the web UI's vendored Preact/htm (`vendor/`) and its design tokens (`ui/ui.css`), so both look the same.
+- Plain `http://` remotes work, but session tokens cross the network unencrypted. Use them only on trusted networks or behind TLS.

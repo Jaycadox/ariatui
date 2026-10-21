@@ -611,6 +611,7 @@ impl UiApp {
                             url,
                             filename: Some(filename),
                             batch,
+                            directory: None,
                         })
                         .await?;
                         self.modal = None;
@@ -1160,6 +1161,7 @@ impl UiApp {
                 url,
                 filename: None,
                 batch,
+                directory: None,
             })
             .await?;
             self.modal = None;
@@ -1178,6 +1180,7 @@ impl UiApp {
                         url,
                         filename: None,
                         batch,
+                        directory: None,
                     })
                     .await?;
                     self.modal = None;
@@ -1189,6 +1192,7 @@ impl UiApp {
                     url,
                     filename: None,
                     batch,
+                    directory: None,
                 })
                 .await?;
                 self.modal = None;
@@ -1207,6 +1211,7 @@ impl UiApp {
                 url: resolved.url,
                 filename: None,
                 batch,
+                directory: None,
             })
             .await?;
             self.modal = None;
@@ -1236,6 +1241,7 @@ impl UiApp {
                 url: resolved.url,
                 filename: Some(resolved.url_filename),
                 batch,
+                directory: None,
             })
             .await?;
             self.modal = None;

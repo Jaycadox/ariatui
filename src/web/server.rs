@@ -690,6 +690,7 @@ async fn api_add_download(
                     url: queued.url,
                     filename: queued.filename,
                     batch: queued.batch,
+                    directory: None,
                 })
                 .await
             {
@@ -745,6 +746,7 @@ async fn extension_add_page(
                     url: queued.url,
                     filename: queued.filename,
                     batch: queued.batch,
+                    directory: None,
                 })
                 .await
             {
@@ -801,6 +803,7 @@ async fn extension_add_submit(
             url: queued.url,
             filename: queued.filename,
             batch: queued.batch,
+            directory: None,
         })
         .await
     {
@@ -1752,6 +1755,7 @@ mod tests {
                 redirect_filename: None,
                 final_url: Some("https://cdn.example.com/server-name.iso".into()),
                 is_torrent: false,
+                ..Default::default()
             },
             None,
         );
@@ -1777,6 +1781,7 @@ mod tests {
                 redirect_filename: None,
                 final_url: Some("https://cdn.example.com/server-name.iso".into()),
                 is_torrent: false,
+                ..Default::default()
             },
             None,
         );
@@ -1974,6 +1979,80 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .ends_with("Big.Show.mkv")
+        );
+    }
+
+    #[tokio::test]
+    async fn extension_previews_describe_links_and_destinations() {
+        let state = test_state("extension-preview").await;
+        let app = router(state.clone());
+        let token = issue_session_cookie_value(state.as_ref(), 30)
+            .await
+            .unwrap();
+
+        let magnet = ui_preview(
+            &app,
+            &token,
+            serde_json::json!({"type":"link","url":"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Big.Show.mkv"}),
+        )
+        .await;
+        assert_eq!(magnet["kind"], "magnet");
+        assert_eq!(magnet["remote_filename"], "Big.Show.mkv");
+        let invalid = ui_preview(
+            &app,
+            &token,
+            serde_json::json!({"type":"link","url":"javascript:alert(1)"}),
+        )
+        .await;
+        assert_eq!(invalid["ok"], false);
+
+        let routed = ui_preview(
+            &app,
+            &token,
+            serde_json::json!({"type":"destination","name":"file.iso"}),
+        )
+        .await;
+        assert_eq!(routed["overridden"], false);
+        let folder = routed["directory"].as_str().unwrap();
+        assert!(routed["destination"].as_str().unwrap().starts_with(folder));
+        assert!(
+            routed["destination"]
+                .as_str()
+                .unwrap()
+                .ends_with("file.iso")
+        );
+
+        let base = std::env::temp_dir().join(format!("ariatui-dest-{}", std::process::id()));
+        let chosen = base.join("new-folder");
+        let chosen_text = chosen.display().to_string();
+        let missing_parent = ui_preview(
+            &app,
+            &token,
+            serde_json::json!({"type":"destination","name":"file.iso","directory":chosen_text}),
+        )
+        .await;
+        assert!(missing_parent["error"].is_string());
+        std::fs::create_dir_all(&base).unwrap();
+        let overridden = ui_preview(
+            &app,
+            &token,
+            serde_json::json!({"type":"destination","name":"a/b","directory":chosen_text}),
+        )
+        .await;
+        assert_eq!(overridden["overridden"], true);
+        assert_eq!(overridden["exists"], false);
+        assert_eq!(
+            overridden["destination"],
+            chosen.join("a/b").display().to_string()
+        );
+        assert!(overridden["name_error"].is_string());
+        std::fs::remove_dir_all(&base).unwrap();
+
+        let directories = ui_preview(&app, &token, serde_json::json!({"type":"directories"})).await;
+        assert_eq!(directories["directories"][0]["source"], "default");
+        assert_eq!(
+            directories["directories"][0]["path"],
+            directories["default"]
         );
     }
 }

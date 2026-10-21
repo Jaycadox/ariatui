@@ -323,6 +323,9 @@ pub struct ResolvedHttpUrl {
     pub redirect_filename: Option<String>,
     pub final_url: Option<String>,
     pub is_torrent: bool,
+    /// The full size, when the server reported one.
+    pub total_bytes: Option<u64>,
+    pub content_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -349,6 +352,9 @@ pub enum ApiRequest {
         filename: Option<String>,
         #[serde(default)]
         batch: Option<u32>,
+        /// Overrides the routing rules' folder for this download.
+        #[serde(default)]
+        directory: Option<String>,
     },
     AddDownload {
         url: String,

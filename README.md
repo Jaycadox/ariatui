@@ -162,7 +162,7 @@ See [extensions/firefox/README.md](extensions/firefox/README.md) for the full fl
 ./scripts/package_firefox_extension.sh
 ```
 
-Then load or install the generated `.xpi`, sign into the AriatUI web UI in a normal tab, and use the extension popup or context menu to send links to AriatUI.
+Then load or install the generated `.xpi`, right-click any link, image, or video and choose **Download with AriaTUI**. The extension uses your browser's web UI session if you have one, or pairs with a PIN on first use.
 
 ## Files
 

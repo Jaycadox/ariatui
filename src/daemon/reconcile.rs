@@ -10,7 +10,7 @@ use chrono::{DateTime, Local, Utc};
 use color_eyre::eyre::{Result, eyre};
 use reqwest::{
     StatusCode,
-    header::{CONTENT_DISPOSITION, CONTENT_TYPE, RANGE},
+    header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -802,14 +802,21 @@ impl DaemonState {
                 url,
                 filename,
                 batch,
+                directory,
             } => {
                 let batch = validate_queue_batch(batch)?;
+                let directory = directory
+                    .as_deref()
+                    .map(crate::routing::validate_directory_input)
+                    .transpose()?;
                 let state = self.app.state.read().await.clone();
                 let uri_kind = classify_download_uri(&url)?;
                 let effective_limit_bps =
                     schedule::resolve(Local::now(), &state)?.effective_limit_bps;
                 if matches!(uri_kind, DownloadUriKind::HttpLike)
-                    && self.try_add_remote_torrent(&url, &state, batch).await?
+                    && self
+                        .try_add_remote_torrent(&url, &state, batch, directory.clone())
+                        .await?
                 {
                     self.save_aria2_session().await;
                     self.perform_refresh().await?;
@@ -827,18 +834,24 @@ impl DaemonState {
                         filename.clone().unwrap_or_else(|| filename_from_url(&url))
                     }
                 };
-                let route = match_rule(
-                    &state.default_download_dir,
-                    &state.download_rules,
-                    &routing_name,
-                )?;
-                tokio::fs::create_dir_all(&route.resolved_directory).await?;
+                let output_dir = match directory {
+                    Some(directory) => directory,
+                    None => {
+                        match_rule(
+                            &state.default_download_dir,
+                            &state.download_rules,
+                            &routing_name,
+                        )?
+                        .resolved_directory
+                    }
+                };
+                tokio::fs::create_dir_all(&output_dir).await?;
                 if matches!(uri_kind, DownloadUriKind::Magnet) {
                     let gid = self
                         .torrent_engine
                         .add_url(
                             &url,
-                            route.resolved_directory,
+                            output_dir,
                             effective_limit_bps,
                             state.torrent_streaming_mode != crate::state::TorrentStreamingMode::Off,
                         )
@@ -854,7 +867,7 @@ impl DaemonState {
                     filename.unwrap_or_else(|| filename_from_url(&url)).trim(),
                 )?;
                 let options = json!({
-                    "dir": route.resolved_directory.display().to_string(),
+                    "dir": output_dir.display().to_string(),
                     "out": filename,
                 });
                 let gid: String = self
@@ -1434,15 +1447,18 @@ impl DaemonState {
             .map(|filename| validate_download_filename(&filename))
             .transpose()?
             .filter(|filename| filename != &url_filename);
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let total_bytes = total_bytes_from_response(&response);
         let is_torrent = is_torrent_target(
             Some(&url_filename),
             remote_filename.as_deref(),
             redirect_filename.as_deref(),
             response.url().as_str(),
-            response
-                .headers()
-                .get(CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok()),
+            content_type.as_deref(),
         );
 
         Ok(ResolvedHttpUrl {
@@ -1452,6 +1468,8 @@ impl DaemonState {
             redirect_filename,
             final_url: Some(response.url().to_string()),
             is_torrent,
+            total_bytes,
+            content_type,
         })
     }
 
@@ -1460,6 +1478,7 @@ impl DaemonState {
         url: &str,
         state: &crate::state::PersistedState,
         batch: Option<u32>,
+        directory: Option<PathBuf>,
     ) -> Result<bool> {
         if !url.starts_with("http://") && !url.starts_with("https://") {
             return Ok(false);
@@ -1511,17 +1530,24 @@ impl DaemonState {
         } else {
             filename_from_url(url)
         };
-        let route = match_rule(
-            &state.default_download_dir,
-            &state.download_rules,
-            &routing_name,
-        )?;
+        let output_dir = match directory {
+            Some(directory) => directory,
+            None => {
+                match_rule(
+                    &state.default_download_dir,
+                    &state.download_rules,
+                    &routing_name,
+                )?
+                .resolved_directory
+            }
+        };
+        tokio::fs::create_dir_all(&output_dir).await?;
         let effective_limit_bps = schedule::resolve(Local::now(), state)?.effective_limit_bps;
         let gid = self
             .torrent_engine
             .add_url(
                 url,
-                route.resolved_directory,
+                output_dir,
                 effective_limit_bps,
                 state.torrent_streaming_mode != crate::state::TorrentStreamingMode::Off,
             )
@@ -1738,6 +1764,31 @@ fn filename_from_url(url: &str) -> String {
         .unwrap_or_else(|| "download".into())
 }
 
+/// The full size behind a HEAD response or a one-byte range probe.
+fn total_bytes_from_response(response: &reqwest::Response) -> Option<u64> {
+    if response.status() == StatusCode::PARTIAL_CONTENT {
+        return response
+            .headers()
+            .get(CONTENT_RANGE)?
+            .to_str()
+            .ok()?
+            .rsplit('/')
+            .next()?
+            .trim()
+            .parse()
+            .ok();
+    }
+    response
+        .headers()
+        .get(CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+        .filter(|bytes| *bytes > 0)
+}
+
 fn filename_from_final_url(url: &str) -> Option<String> {
     let filename = filename_from_url(url);
     if filename == "download" {
@@ -1810,7 +1861,7 @@ fn expand_tilde(value: &str) -> PathBuf {
     PathBuf::from(value)
 }
 
-fn validate_download_filename(input: &str) -> Result<String> {
+pub(crate) fn validate_download_filename(input: &str) -> Result<String> {
     let filename = input.trim();
     if filename.is_empty() {
         return Err(eyre!("filename cannot be empty"));
