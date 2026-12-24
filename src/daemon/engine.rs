@@ -32,14 +32,17 @@ use crate::{
         RoutingSnapshot, Snapshot, TorrentDownloadSnapshot, TorrentSettingsSnapshot, WebUiSnapshot,
         WebhookSnapshot,
     },
+    eta::{Forecaster, Learned, QbtSide, View},
     history::{self, HistoryFile},
     links::{self, Scheme},
-    persist::JsonFile,
-    qbt::{EngineView, Qbt, QbtView},
+    persist::{self, JsonFile, load_json},
+    qbt::{self, EngineView, Qbt, QbtView, model::Torrent},
     routing, schedule,
     speed::RollingSpeedTracker,
+    starlink::{self, model::StarlinkSettings},
     state::{Settings, TorrentStreamingMode, validate_queue_batch},
     torrent_engine::{self, TorrentEngine, is_torrent_gid},
+    units::format_eta,
     web::{WebRuntime, pairing},
     webhook::Webhook,
 };
@@ -74,6 +77,9 @@ pub enum Command {
     },
 }
 
+/// Shorter Starlink outages, in seconds, aren't worth an alert.
+const MIN_OUTAGE: f64 = 30.0;
+
 pub struct Engine {
     app: Arc<AppContext>,
     settings: Settings,
@@ -85,6 +91,8 @@ pub struct Engine {
     retries: JsonFile<RetryBook>,
     history: JsonFile<HistoryFile>,
     speed: RollingSpeedTracker,
+    forecaster: Forecaster,
+    forecast_at: Option<Instant>,
     notifier: Notifier,
     idempotency: HashMap<String, String>,
     warnings: Warnings,
@@ -94,6 +102,10 @@ pub struct Engine {
     qbt_view: watch::Receiver<Arc<QbtView>>,
     /// How many finished torrents were announced.
     qbt_announced: usize,
+    starlink: starlink::Watcher,
+    starlink_view: watch::Receiver<Arc<starlink::View>>,
+    /// How many Starlink outages were announced.
+    starlink_announced: usize,
     /// The latest reconciled view, used to answer requests.
     current: Vec<DownloadItem>,
     torrent_list: Vec<TorrentDownloadSnapshot>,
@@ -109,6 +121,7 @@ impl Engine {
         settings: Settings,
         web: watch::Receiver<WebRuntime>,
         qbt: Qbt,
+        starlink: starlink::Watcher,
     ) -> Result<(Self, watch::Receiver<Arc<Snapshot>>)> {
         let paths = &app.paths;
         let torrents =
@@ -124,6 +137,8 @@ impl Engine {
             retries: JsonFile::load(paths.retry_state_file.clone()),
             history,
             speed: RollingSpeedTracker::default(),
+            forecaster: Forecaster::new(load_json::<Learned>(&paths.eta_file)),
+            forecast_at: None,
             notifier: Notifier::default(),
             idempotency: HashMap::new(),
             warnings: Warnings::default(),
@@ -132,6 +147,9 @@ impl Engine {
             qbt_view: qbt.subscribe(),
             qbt,
             qbt_announced: 0,
+            starlink_view: starlink.subscribe(),
+            starlink,
+            starlink_announced: 0,
             current: Vec::new(),
             torrent_list: Vec::new(),
             torrent_limit: None,
@@ -228,12 +246,22 @@ impl Engine {
     ) -> Result<Option<Payload>> {
         match request {
             Request::Ping | Request::GetSnapshot | Request::Subscribe => {}
+            Request::Forecast { gid } => {
+                let plan = self.forecaster.plan(&gid).ok_or_else(|| {
+                    ApiError::not_found("nothing can be said about that download yet")
+                })?;
+                return Ok(Some(Payload::Forecast(plan)));
+            }
             Request::ResolveUrl { .. }
             | Request::TestWebhook
             | Request::EnableHttps
             | Request::FindMachines
             | Request::SyncSchedule(_)
             | Request::StopScheduleSync
+            | Request::StarlinkHistory { .. }
+            | Request::StarlinkEvents
+            | Request::StarlinkNetwork
+            | Request::StarlinkSky
             | Request::ConnectQbittorrent(_)
             | Request::ForgetQbittorrent
             | Request::InspectTorrent { .. }
@@ -524,7 +552,10 @@ impl Engine {
             }
         };
         info!("added {name} as {gid}");
-        self.queue.edit(|queue| queue.set_batch(&gid, batch));
+        let bytes = resolved.as_ref().filter(|_| kind == LinkKind::File);
+        let bytes = bytes.and_then(|resolved| resolved.total_bytes);
+        self.queue
+            .edit(|queue| queue.set_batch(&gid, batch) | queue.set_bytes(&gid, bytes));
         if let Some(key) = key {
             self.idempotency.insert(key.to_string(), gid.clone());
         }
@@ -785,6 +816,7 @@ impl Engine {
             num_stopped: self.history.get().items.len() as u64,
         };
         self.current = current;
+        self.forecast();
         self.qbt.update(EngineView {
             enabled: self.settings.qbittorrent_enabled,
             torrents_to: self.settings.qbittorrent_torrents_to,
@@ -794,6 +826,9 @@ impl Engine {
             speed: self.global.download_speed_bps,
             web_port: self.settings.web_ui_port,
         });
+
+        self.starlink.configure(self.starlink_settings());
+        self.announce_outages();
 
         let daily_failures = self.process_retries(rpc.as_ref()).await;
         // Without an answer from aria2, a missing download isn't a gone one:
@@ -805,6 +840,52 @@ impl Engine {
         self.flush();
         self.publish();
         debug!("reconciled in {:?}", started.elapsed());
+    }
+
+    /// Work out when everything will be done. Every other pass is plenty, and a
+    /// change in the queue doesn't wait.
+    fn forecast(&mut self) {
+        const EVERY: Duration = Duration::from_millis(1_900);
+        let known = self.forecaster.forecasts();
+        let new = self
+            .current
+            .iter()
+            .any(|item| item.status == DownloadStatus::Active && !known.contains_key(&item.gid));
+        let due = self.forecast_at.is_none_or(|at| at.elapsed() >= EVERY);
+        if due || new {
+            self.forecast_at = Some(Instant::now());
+            let now = Local::now();
+            let qbt = self.qbt_view.borrow().clone();
+            let status = &qbt.status;
+            self.forecaster.update(&View {
+                now,
+                scheduler: &schedule::snapshot(now, &self.settings),
+                slots: self.settings.queue_slots,
+                active_batch: self.queue_summary.active_batch,
+                downloads: &self.current,
+                history: &self.history.get().items,
+                torrents: &qbt.torrents,
+                qbt: QbtSide {
+                    local: status.local,
+                    shares: status.local && status.speed.sync,
+                    ceiling: status.speed.own_limit_bps,
+                    slots: status.download_slots,
+                },
+                outages: self.starlink_view.borrow().outages,
+            });
+            if let Some(learned) = self.forecaster.take_learned()
+                && let Err(error) = persist::save_json(&self.app.paths.eta_file, &learned)
+            {
+                warn!("failed to save what was learned about the line: {error:#}");
+            }
+        }
+        // Everything that shows a time left shows this one.
+        for item in &mut self.current {
+            let forecast = self.forecaster.forecasts().get(&item.gid);
+            item.eta_seconds = forecast
+                .map(|forecast| forecast.likely)
+                .or(item.eta_seconds);
+        }
     }
 
     /// Resubmit failed downloads that are due, returning the GIDs that just
@@ -863,6 +944,34 @@ impl Engine {
         self.post_alerts(messages);
     }
 
+    fn starlink_settings(&self) -> StarlinkSettings {
+        StarlinkSettings {
+            enabled: self.settings.starlink_enabled,
+            dish: self.settings.starlink_dish.clone(),
+            router: self.settings.starlink_router.clone(),
+            alerts: self.settings.starlink_alerts,
+        }
+    }
+
+    /// Say that Starlink was down, once it is back: before that, nothing gets
+    /// out.
+    fn announce_outages(&mut self) {
+        let view = self.starlink_view.borrow().clone();
+        let ended = view.recovered.iter().skip(self.starlink_announced);
+        let messages = ended
+            .filter(|(seconds, _)| self.settings.starlink_alerts && *seconds >= MIN_OUTAGE)
+            .map(|(seconds, why)| notify::Message {
+                title: "Starlink is back".into(),
+                body: format!(
+                    "It was down for {}. Reason: {why}.",
+                    format_eta(Some(seconds.round() as u64))
+                ),
+            })
+            .collect();
+        self.starlink_announced = view.recovered.len();
+        self.post_alerts(messages);
+    }
+
     fn notify(&mut self, daily_failures: &[String]) {
         let messages = self.notifier.observe(
             &self.history.get().items,
@@ -901,6 +1010,19 @@ impl Engine {
         self.published.send_replace(snapshot);
     }
 
+    /// The torrents, with the forecast instead of qBittorrent's own guess, which
+    /// knows neither the schedule nor what else is downloading.
+    fn forecast_torrents(&self, torrents: &[Torrent]) -> Vec<Torrent> {
+        let forecasts = self.forecaster.forecasts();
+        let mut torrents = torrents.to_vec();
+        for torrent in &mut torrents {
+            if let Some(forecast) = forecasts.get(&qbt::model::gid(&torrent.hash)) {
+                torrent.eta_seconds = Some(forecast.likely);
+            }
+        }
+        torrents
+    }
+
     fn build_snapshot(&mut self) -> Snapshot {
         let settings = &self.settings;
         let paths = &self.app.paths;
@@ -908,6 +1030,8 @@ impl Engine {
         let qbt = self.qbt_view.borrow().clone();
         let mut history = self.history.get().items.clone();
         queue::attach_metadata(self.queue.get(), &mut history);
+        let mut star = self.starlink_view.borrow().status.clone();
+        star.settings = self.starlink_settings();
         let mut scheduler = schedule::snapshot(Local::now(), settings);
         if let Some(source) = &mut scheduler.source {
             source.error = self.sync_error.clone();
@@ -961,8 +1085,10 @@ impl Engine {
             current_downloads: self.current.clone(),
             history_downloads: history,
             warnings: self.warnings.current(),
+            forecasts: self.forecaster.forecasts().clone(),
+            starlink: star,
             qbittorrent: qbt.status.clone(),
-            qbt_torrents: qbt.torrents.clone(),
+            qbt_torrents: self.forecast_torrents(&qbt.torrents),
         }
     }
 }

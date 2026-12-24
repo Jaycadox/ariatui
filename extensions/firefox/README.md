@@ -3,7 +3,7 @@
 A Firefox-only WebExtension for sending downloads and torrents to local or remote AriaTUI instances, and for watching them.
 
 - **Right-click** a link, image, video, or audio element and choose **Download with AriaTUI**. With more than one remote, pick which one from the submenu.
-- The **toolbar button** shows everything the remote is downloading, live, with buttons to pause, start, and remove. Click a torrent to choose its files. Paste a link or magnet at the top to add it.
+- The **toolbar button** shows everything the remote is downloading, live, with buttons to pause, start, and remove. Click a torrent to choose its files, or hover over a time left to see when it will be done. Behind a Starlink dish, a **Starlink** tab shows the connection, sky, devices, and events. Paste a link or magnet at the top to add it.
 - The dialog is bundled with the extension, so it opens instantly. The server lookups start the moment you click the menu, while the window is still opening.
 - Press **Enter** to download. The window closes right away. If AriaTUI rejects the download, the dialog reopens with your edits and the reason. **Esc** cancels.
 
@@ -50,7 +50,7 @@ For iterating on the extension. Firefox removes temporary add-ons when it exits.
 On Firefox Nightly or Developer Edition:
 
 1. In `about:config`, set `xpinstall.signatures.required` to `false`.
-2. Package the extension with `./scripts/package_firefox_extension.sh`. It prints the output path, usually `dist/download-via-ariatui-0.5.0.xpi`.
+2. Package the extension with `./scripts/package_firefox_extension.sh`. It prints the output path, usually `dist/download-via-ariatui-0.6.0.xpi`.
 3. In `about:addons`, open the gear menu, choose **Install Add-on From File…**, and pick the `.xpi`.
 
 The install survives restarts. Unsigned installs don't update themselves: rebuild and reinstall after changes.

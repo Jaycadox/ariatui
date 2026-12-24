@@ -10,9 +10,11 @@ use ratatui::{
     widgets::{Cell, Clear, Paragraph, Row, Wrap},
 };
 
-use super::split_details;
+use chrono::Local;
+
+use super::{downloads::forecast_lines, split_details};
 use crate::{
-    qbt::model::{QbtLink, Torrent, TorrentDetails, TorrentFile, TorrentState},
+    qbt::model::{QbtLink, Torrent, TorrentDetails, TorrentFile, TorrentState, gid},
     tui::{
         app::App,
         keys::Tab,
@@ -285,7 +287,7 @@ fn draw_details(frame: &mut Frame<'_>, area: Rect, app: &App) {
         return frame.render_widget(Span::styled("Loading…", DIM), inner);
     };
     let lines = match pane {
-        Pane::Info => info_lines(torrent, details, inner.width),
+        Pane::Info => info_lines(app, torrent, details, inner.width),
         Pane::Files => file_lines(&details.files, &HashSet::new(), None, inner.width),
         Pane::Trackers => details
             .trackers
@@ -346,7 +348,12 @@ fn draw_details(frame: &mut Frame<'_>, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn info_lines(torrent: &Torrent, details: &TorrentDetails, width: u16) -> Vec<Line<'static>> {
+fn info_lines(
+    app: &App,
+    torrent: &Torrent,
+    details: &TorrentDetails,
+    width: u16,
+) -> Vec<Line<'static>> {
     let share = match torrent.ratio_limit {
         -2.0 => "global setting".into(),
         limit if limit < 0.0 => "no limit".into(),
@@ -390,7 +397,10 @@ fn info_lines(torrent: &Torrent, details: &TorrentDetails, width: u16) -> Vec<Li
         ),
     ];
     if torrent.state.wants_download() {
-        lines.push(kv("ETA", LABEL, format_eta(torrent.eta_seconds)));
+        match app.snapshot.forecasts.get(&gid(&torrent.hash)) {
+            Some(forecast) => lines.extend(forecast_lines(Local::now(), forecast, 13)),
+            None => lines.push(kv("ETA", LABEL, format_eta(torrent.eta_seconds))),
+        }
     }
     lines.extend([
         kv(

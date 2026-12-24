@@ -19,6 +19,10 @@ pub struct QueueEntry {
     /// scheduler-held downloads resume on their batch's turn, so manual
     /// pauses are never undone.
     pub held: bool,
+    /// The size its server gave when it was added. aria2 only finds out once
+    /// the download starts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -43,6 +47,10 @@ impl QueueBook {
 
     pub fn set_held(&mut self, gid: &str, held: bool) -> bool {
         self.update(gid, |entry| entry.held = held)
+    }
+
+    pub fn set_bytes(&mut self, gid: &str, bytes: Option<u64>) -> bool {
+        self.update(gid, |entry| entry.bytes = bytes)
     }
 
     fn update(&mut self, gid: &str, change: impl FnOnce(&mut QueueEntry)) -> bool {
@@ -113,6 +121,10 @@ pub fn attach_metadata(state: &QueueBook, items: &mut [DownloadItem]) {
         .collect::<HashMap<_, _>>();
 
     for item in items {
+        if item.total_bytes == 0 {
+            let known = state.entries.get(&item.gid).and_then(|entry| entry.bytes);
+            item.total_bytes = known.unwrap_or(0);
+        }
         item.queue_held = state.is_held(&item.gid);
         item.batch = state.batch(&item.gid);
         if item.batch.is_some() {

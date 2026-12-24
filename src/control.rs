@@ -9,6 +9,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use chrono::{DateTime, Local};
 use color_eyre::eyre::{Result, bail};
 use serde_json::{Value, json};
 
@@ -16,17 +17,19 @@ use crate::{
     api::{
         AddDownload, ApiError, BatchTarget, DownloadItem, DownloadStatus, Machine, PairVia,
         Payload, QbtPatch, Request, RoutingPatch, ScheduleSync, SettingsPatch, Snapshot,
-        SyncDirection, TorrentDownloadSnapshot, TorrentStreamingPatch, WebUiPatch, WebUiSnapshot,
-        WebhookPatch, WeekdaySchedule,
+        StarlinkPatch, SyncDirection, TorrentDownloadSnapshot, TorrentStreamingPatch, WebUiPatch,
+        WebUiSnapshot, WebhookPatch, WeekdaySchedule,
     },
     cli::*,
     client::DaemonClient,
+    eta::{ALL, Forecast, Plan},
     paths::AppPaths,
     qbt::model::{
         LabelChange, PreferenceGroup, QbtLink, QbtLogin, Torrent, TorrentAction, TorrentOptions,
     },
     routing::{self, RoutingRule},
     servers::{self, Server, ServerBook},
+    starlink::{model as star, words},
     state::{Limit, SpeedMode, TorrentStreamingMode},
     tui::{parse_preference, preference_text},
     units,
@@ -188,6 +191,7 @@ pub async fn run(cli: &Cli, paths: &AppPaths, command: Commands) -> Result<()> {
         Commands::Route { command } => route(&ctl, command).await,
         Commands::Torrent { command } => torrent(&ctl, command).await,
         Commands::Qbittorrent { command } => qbittorrent(&ctl, command).await,
+        Commands::Starlink { command } => starlink(&ctl, command).await,
         Commands::Web { command } => web(&ctl, command).await,
         Commands::Webhook { command } => webhook(&ctl, command).await,
         Commands::Server { command } => server(&ctl, paths, command).await,
@@ -457,6 +461,7 @@ async fn download(ctl: &Ctl, command: DownloadCommands) -> Result<()> {
                 )
             })
         }
+        DownloadCommands::Forecast { gid } => forecast(ctl, gid).await,
         DownloadCommands::Resolve { url } => {
             let reply = ctl.send(Request::ResolveUrl { url }).await?;
             let Some(Payload::Resolved(resolved)) = reply.payload else {
@@ -1845,6 +1850,341 @@ async fn webhook(ctl: &Ctl, command: WebhookCommands) -> Result<()> {
 /* Helpers                                                                  */
 /* ------------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------------ */
+/* Forecasts and Starlink                                                   */
+/* ------------------------------------------------------------------------ */
+
+fn human_forecast(name: &str, forecast: &Forecast) -> String {
+    let clock = |seconds| units::clock(Local::now(), seconds);
+    format!(
+        "{:>9}  around {}, between {} and {}  {name}",
+        units::format_eta(Some(forecast.likely)),
+        clock(forecast.likely),
+        clock(forecast.early),
+        clock(forecast.late),
+    )
+}
+
+async fn forecast(ctl: &Ctl, gid: Option<String>) -> Result<()> {
+    let snapshot = ctl.snapshot().await?;
+    let name_of = |gid: &str| {
+        let torrents = snapshot.qbt_torrents.iter();
+        let mut torrents = torrents.filter(|t| crate::qbt::model::gid(&t.hash) == gid);
+        match (snapshot.find(gid), torrents.next()) {
+            (Some(item), _) => item.name.clone(),
+            (_, Some(torrent)) => torrent.name.clone(),
+            _ => gid.to_string(),
+        }
+    };
+    if let Some(gid) = gid {
+        let reply = ctl.send(Request::Forecast { gid: gid.clone() }).await?;
+        let Some(Payload::Forecast(plan)) = reply.payload else {
+            bail!("the daemon did not answer with a forecast");
+        };
+        let data = serde_json::to_value(&plan)?;
+        return ctl.emit("download.forecast", data, || {
+            human_plan(&name_of(&gid), &plan)
+        });
+    }
+    let mut forecasts = snapshot.forecasts.iter().collect::<Vec<_>>();
+    forecasts.sort_by_key(|(key, forecast)| (*key == ALL, forecast.likely));
+    let items = forecasts
+        .iter()
+        .filter(|(key, _)| *key != ALL)
+        .map(|(key, forecast)| {
+            let mut value = json!(forecast);
+            value["gid"] = json!(key);
+            value["name"] = json!(name_of(key));
+            value
+        })
+        .collect::<Vec<_>>();
+    let data = json!({ "items": items, "all": snapshot.forecasts.get(ALL) });
+    ctl.emit("download.forecast", data, || {
+        let lines = forecasts.iter().map(|(key, forecast)| match key.as_str() {
+            ALL => human_forecast("everything", forecast),
+            key => human_forecast(&name_of(key), forecast),
+        });
+        let lines = lines.collect::<Vec<_>>();
+        if lines.is_empty() {
+            "Nothing is downloading.".into()
+        } else {
+            lines.join("\n")
+        }
+    })
+}
+
+fn human_plan(name: &str, plan: &Plan) -> String {
+    let mut lines = vec![
+        human_forecast(name, &plan.forecast),
+        format!("Waits for {}", plan.forecast.holds_back.reason()),
+    ];
+    for phase in &plan.phases {
+        let why = match (phase.end.as_str(), &phase.finished_peer) {
+            ("done", _) => "until it's done".into(),
+            ("peer", Some(name)) => format!("until {name} is done"),
+            ("schedule", _) => "until the limit changes".into(),
+            _ => "as the line usually goes".to_string(),
+        };
+        lines.push(format!(
+            "  {:<10} {:>12}  {why}",
+            units::clock(Local::now(), phase.start),
+            units::format_bytes_per_sec(phase.speed)
+        ));
+    }
+    lines.join("\n")
+}
+
+fn human_starlink(star: &star::Starlink) -> String {
+    if !star.present {
+        return if star.settings.enabled {
+            "No Starlink dish answers here.".into()
+        } else {
+            "Starlink is turned off (`ariatui starlink set --enabled on`).".into()
+        };
+    }
+    let mut lines = vec![
+        format!(
+            "Starlink:   {}, up {}",
+            star.summary,
+            units::format_eta(Some(star.uptime_seconds))
+        ),
+        format!(
+            "Speed:      ↓ {}  ↑ {}",
+            words::format_bits(star.download_bps),
+            words::format_bits(star.upload_bps)
+        ),
+        format!(
+            "Ping:       {} ({:.1}% lost in the last minute)",
+            words::format_ms(star.latency_ms),
+            star.loss * 100.0
+        ),
+        format!(
+            "Outages:    {} today, {} in total",
+            star.outages.count,
+            words::format_lasted(star.outages.seconds as f64)
+        ),
+        format!(
+            "Sky:        {}, blocked {:.2}% of the time",
+            words::verdict(star.obstructed),
+            star.obstructed * 100.0
+        ),
+        format!("Dish:       {} ({})", star.model, star.software),
+    ];
+    if let Some(watts) = star.power_watts {
+        lines.push(format!("Power:      {watts:.0} W"));
+    }
+    if let Some(router) = &star.router {
+        let mesh = match router.mesh_nodes {
+            0 => String::new(),
+            1 => " and a mesh node".into(),
+            count => format!(" and {count} mesh nodes"),
+        };
+        lines.push(format!(
+            "Router:     {} with {} devices{mesh}",
+            router.model, router.devices
+        ));
+    }
+    let notes = star.restricted.iter().chain(&star.update).cloned();
+    let alerts = star.alerts.iter().map(|alert| alert.text.clone());
+    lines.extend(
+        alerts
+            .chain(notes)
+            .map(|text| format!("Note:       {text}")),
+    );
+    lines.join("\n")
+}
+
+/// A line of blocks, highest where the values are.
+fn spark(values: &[Option<f64>], width: usize) -> String {
+    const LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let chunks = values.chunks(values.len().div_ceil(width).max(1));
+    let peaks = chunks
+        .map(|chunk| chunk.iter().flatten().copied().reduce(f64::max))
+        .collect::<Vec<_>>();
+    let top = peaks.iter().flatten().copied().fold(1e-9, f64::max);
+    peaks
+        .into_iter()
+        .map(|peak| match peak {
+            Some(value) => LEVELS[((value / top * 7.0).round() as usize).min(7)],
+            None => ' ',
+        })
+        .collect()
+}
+
+fn human_star_history(history: &star::History) -> String {
+    let whole = |values: &[Option<u64>]| {
+        let values = values.iter().map(|value| value.map(|value| value as f64));
+        spark(&values.collect::<Vec<_>>(), 72)
+    };
+    let small = |values: &[Option<f32>]| {
+        let values = values.iter().map(|value| value.map(f64::from));
+        spark(&values.collect::<Vec<_>>(), 72)
+    };
+    let totals = &history.totals;
+    let mut lines = vec![
+        format!(
+            "Last {}: {} down, {} up",
+            history.window.label(),
+            units::format_bytes(totals.downloaded),
+            units::format_bytes(totals.uploaded)
+        ),
+        format!("Download  {}", whole(&history.download_bps)),
+        format!("Upload    {}", whole(&history.upload_bps)),
+        format!(
+            "Ping      {}  {} on average",
+            small(&history.latency_ms),
+            words::format_ms(totals.average_latency_ms.map(f64::from))
+        ),
+        format!(
+            "Lost      {}  {:.2}% got through",
+            small(&history.loss),
+            totals.success.unwrap_or(1.0) * 100.0
+        ),
+    ];
+    if let Some(energy) = totals.energy_wh {
+        lines.push(format!(
+            "Power     {}  {energy:.0} Wh",
+            small(&history.power_watts)
+        ));
+    }
+    lines.join("\n")
+}
+
+async fn starlink(ctl: &Ctl, command: StarlinkCommands) -> Result<()> {
+    let unexpected = || bail!("the daemon sent an unexpected answer");
+    match command {
+        StarlinkCommands::Status { watch, interval } => {
+            let interval = parse_duration(&interval)?;
+            loop {
+                let star = ctl.snapshot().await?.starlink;
+                ctl.emit("starlink.status", json!(star), || human_starlink(&star))?;
+                if !watch {
+                    return Ok(());
+                }
+                tokio::time::sleep(interval).await;
+            }
+        }
+        StarlinkCommands::History { window } => {
+            let reply = ctl.send(Request::StarlinkHistory { window }).await?;
+            let Some(Payload::StarlinkHistory(history)) = reply.payload else {
+                return unexpected();
+            };
+            ctl.emit("starlink.history", json!(history), || {
+                human_star_history(&history)
+            })
+        }
+        StarlinkCommands::Events {
+            limit,
+            outages,
+            all,
+        } => {
+            let reply = ctl.send(Request::StarlinkEvents).await?;
+            let Some(Payload::StarlinkEvents(events)) = reply.payload else {
+                return unexpected();
+            };
+            let events = events
+                .into_iter()
+                .filter(|event| event.outage || (!outages && (all || event.severity != "info")))
+                .take(limit)
+                .collect::<Vec<_>>();
+            ctl.emit("starlink.events", json!({ "items": events }), || {
+                let lines = events.iter().map(|event| {
+                    let at = DateTime::from_timestamp(event.at, 0).unwrap_or_default();
+                    let lasted = event.seconds.map_or_else(String::new, words::format_lasted);
+                    format!(
+                        "{}  {lasted:>8}  {}",
+                        at.with_timezone(&Local).format("%a %d %b %H:%M"),
+                        words::event_title(event)
+                    )
+                });
+                let lines = lines.collect::<Vec<_>>();
+                if lines.is_empty() {
+                    "Nothing to report.".into()
+                } else {
+                    lines.join("\n")
+                }
+            })
+        }
+        StarlinkCommands::Devices | StarlinkCommands::Mesh => {
+            let reply = ctl.send(Request::StarlinkNetwork).await?;
+            let Some(Payload::StarlinkNetwork(network)) = reply.payload else {
+                return unexpected();
+            };
+            if matches!(command, StarlinkCommands::Mesh) {
+                let data = json!({ "items": network.nodes, "radios": network.radios });
+                return ctl.emit("starlink.mesh", data, || {
+                    let lines = network.nodes.iter().map(|node| {
+                        let link = match (node.online, node.main) {
+                            (false, _) => "not connected".to_string(),
+                            (_, true) => "main router".to_string(),
+                            _ => format!("mesh node, {}", node.link),
+                        };
+                        format!(
+                            "{:<20} {:<16} {link}, {} devices",
+                            node.name, node.hardware, node.devices
+                        )
+                    });
+                    lines.collect::<Vec<_>>().join("\n")
+                });
+            }
+            let data = json!({ "items": network.devices });
+            ctl.emit("starlink.devices", data, || {
+                let lines = network.devices.iter().map(|device| {
+                    let (down, up) = words::speeds(device);
+                    format!(
+                        "{} {:<28} ↓ {down:>10}  ↑ {up:>10}  {:<7}  {:<15}  {}",
+                        words::bars(device.bars),
+                        device.name,
+                        device.link,
+                        device.ip,
+                        device.node
+                    )
+                });
+                lines.collect::<Vec<_>>().join("\n")
+            })
+        }
+        StarlinkCommands::Sky => {
+            let star = ctl.snapshot().await?.starlink;
+            let reply = ctl.send(Request::StarlinkSky).await?;
+            let Some(Payload::StarlinkSky(sky)) = reply.payload else {
+                return unexpected();
+            };
+            let data = json!({
+                "map": sky,
+                "alignment": star.alignment,
+                "obstructed": star.obstructed,
+                "advice": words::aim_advice(&star.alignment),
+            });
+            ctl.emit("starlink.sky", data, || {
+                format!(
+                    "View of the sky: {}, blocked {:.2}% of the time.\n{}.",
+                    words::verdict(star.obstructed),
+                    star.obstructed * 100.0,
+                    words::aim_advice(&star.alignment)
+                )
+            })
+        }
+        StarlinkCommands::Set {
+            enabled,
+            alerts,
+            dish,
+            router,
+        } => {
+            let patch = StarlinkPatch {
+                enabled: enabled.map(OnOffArg::on),
+                alerts: alerts.map(OnOffArg::on),
+                dish,
+                router,
+            };
+            let patch = SettingsPatch {
+                starlink: Some(patch),
+                ..Default::default()
+            };
+            ctl.settings(patch, "Starlink settings saved.").await
+        }
+    }
+}
+
 fn select(snapshot: &Snapshot, selector: &Selector) -> Result<DownloadItem> {
     let torrents = snapshot.qbt_torrents.iter().map(Torrent::as_download);
     let matches = snapshot
@@ -1945,11 +2285,12 @@ fn print_tsv(data: &Value) {
 
 fn human_item(item: &DownloadItem) -> String {
     format!(
-        "{}  {:<8}  {:>5.1}%  {:>12}  {}",
+        "{}  {:<8}  {:>5.1}%  {:>12}  {:>8}  {}",
         item.gid,
         item.status.as_str(),
         item.progress() * 100.0,
         units::format_bytes_per_sec(item.download_speed_bps),
+        units::format_eta(item.eta_seconds),
         item.name
     )
 }
@@ -1961,13 +2302,15 @@ fn status_json(snapshot: &Snapshot) -> Value {
         "global": snapshot.global,
         "scheduler": snapshot.scheduler,
         "queue": snapshot.queue,
+        "forecasts": snapshot.forecasts,
+        "starlink": snapshot.starlink.present.then_some(&snapshot.starlink),
         "warnings": snapshot.warnings,
     })
 }
 
 fn human_status(snapshot: &Snapshot) -> String {
     let aria2 = &snapshot.aria2;
-    format!(
+    let mut text = format!(
         "Daemon:     pid {} ({})\naria2c:     {:?}{}\nDownloads:  {} active, {} waiting, {} in history\n\
          Speed:      {}\nLimit:      {} ({:?})\nWarnings:   {}",
         snapshot.daemon.pid,
@@ -1984,7 +2327,17 @@ fn human_status(snapshot: &Snapshot) -> String {
         limit_text(snapshot.scheduler.effective_limit_bps),
         snapshot.scheduler.mode,
         join_or_none(&snapshot.warnings),
-    )
+    );
+    if let Some(all) = snapshot.forecasts.get(ALL) {
+        text.push_str(&format!(
+            "\nAll done:   around {}",
+            units::clock(Local::now(), all.likely)
+        ));
+    }
+    if snapshot.starlink.present {
+        text.push_str(&format!("\nStarlink:   {}", snapshot.starlink.summary));
+    }
+    text
 }
 
 fn join_or_none(values: &[String]) -> String {

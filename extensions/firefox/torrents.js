@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "./vendor/hooks.js";
 import { formatBytes, followState, request } from "./lib/common.js";
 import { Icon, Spinner, html } from "./ui/kit.js";
+import { StarlinkPanel } from "./starlink.js";
 
 const speed = (bps) => `${formatBytes(bps) || "0 B"}/s`;
 const eta = (seconds) => {
@@ -11,6 +12,13 @@ const eta = (seconds) => {
   if (seconds < 172800) return `${Math.round(seconds / 3600)} h left`;
   return `${Math.round(seconds / 86400)} days left`;
 };
+/** A clock time that many seconds from now, with the day when that could be mistaken. */
+const clock = (seconds) => {
+  const at = new Date(Date.now() + seconds * 1000);
+  const today = seconds < 12 * 3600 || at.toDateString() === new Date().toDateString();
+  return at.toLocaleString([], today ? { hour: "2-digit", minute: "2-digit" } : { weekday: "short", hour: "2-digit", minute: "2-digit" });
+};
+const range = (forecast) => (forecast ? `Done around ${clock(forecast.likely)}, between ${clock(forecast.early)} and ${clock(forecast.late)}` : undefined);
 const percent = (done, total) => (total ? Math.min(100, (done / total) * 100) : 0);
 
 /* ---------------- files ---------------- */
@@ -97,13 +105,13 @@ function collect(state, filter, needle) {
   const downloads = state.current_downloads.map((item) => ({
     id: item.gid, name: item.name, done: item.completed_bytes, total: item.total_bytes, down: item.download_speed_bps, up: 0,
     label: item.queue_held ? "Held" : { active: "Downloading", waiting: "Waiting", paused: "Paused" }[item.status] || item.status,
-    tone: item.status === "active" ? "ok" : "warn", stopped: item.status === "paused", busy: true, eta: state.eta[item.gid],
+    tone: item.status === "active" ? "ok" : "warn", stopped: item.status === "paused", busy: true, eta: state.eta[item.gid], forecast: state.forecasts?.[item.gid],
   }));
   const torrents = state.qbt_torrents.map((torrent) => ({
     id: `qbt:${torrent.hash}`, hash: torrent.hash, name: torrent.name, done: torrent.completed_bytes, total: torrent.total_bytes,
     down: torrent.download_speed_bps, up: torrent.upload_speed_bps, label: LABELS[torrent.state] || torrent.state, tone: TONES[torrent.state] || "",
     stopped: isStopped(torrent), busy: isDownloading(torrent) || torrent.state === "stopped" || torrent.upload_speed_bps > 0 || TONES[torrent.state] === "bad",
-    eta: torrent.download_speed_bps ? torrent.eta_seconds : null, category: torrent.category,
+    eta: isDownloading(torrent) && torrent.state !== "metadata" ? torrent.eta_seconds : null, forecast: state.forecasts?.[`qbt:${torrent.hash}`], category: torrent.category,
   }));
   const rank = (item) => (item.down ? 0 : item.busy && !item.stopped ? 1 : 2);
   return [...downloads, ...torrents]
@@ -120,7 +128,7 @@ function MonitorRow({ item, open, onOpen, act }) {
       <div class="grow col tight"><div class="row" style="gap:6px"><${Icon} name=${item.hash ? "magnet" : "file"} size=${12} /><span class="truncate mon-name" title=${item.name}>${item.name}</span></div>
         <div class=${`bar ${item.tone}`}><span style=${`width:${progress}%`}></span></div>
         <div class="mon-meta"><span class=${item.tone === "bad" ? "error-text" : ""}>${item.label}</span><span>${Math.floor(progress)}% of ${formatBytes(item.total) || "?"}</span>
-          ${item.down > 0 && html`<span class="ok-text">↓ ${speed(item.down)}</span>`}${item.up > 0 && html`<span>↑ ${speed(item.up)}</span>`}<span>${eta(item.eta)}</span></div></div>
+          ${item.down > 0 && html`<span class="ok-text">↓ ${speed(item.down)}</span>`}${item.up > 0 && html`<span>↑ ${speed(item.up)}</span>`}<span title=${range(item.forecast)}>${eta(item.eta)}</span></div></div>
       <button class="btn btn-ghost btn-icon btn-sm" type="button" title=${item.stopped ? "Start" : "Pause"} aria-label=${`${item.stopped ? "Start" : "Pause"} ${item.name}`}
         onClick=${() => act(item.stopped ? "resume" : "pause", { gid: item.id })}><${Icon} name=${item.stopped ? "play" : "pause"} /></button>
       <button class="btn btn-ghost btn-icon btn-sm danger" type="button" title="Remove" aria-label=${`Remove ${item.name}`} onClick=${() => { onOpen(true); setRemoving(true); }}><${Icon} name="x" /></button>
@@ -183,19 +191,22 @@ export function Monitor({ remote, onError }) {
   const down = state.global.download_speed_bps + (qbt.stats.download_speed_bps || 0);
   const up = state.global.upload_speed_bps + (qbt.stats.upload_speed_bps || 0);
   const limit = state.scheduler.effective_limit_bps;
+  const star = state.starlink?.present ? state.starlink : null;
+  const showing = filter === "starlink" && !star ? "active" : filter;
+  const all = Object.keys(state.forecasts || {}).length > 2 ? state.forecasts.all : null;
   return html`<section class="monitor">
     <div class="mon-head"><b class="tabular">↓ ${speed(down)}</b><span class="muted tabular">↑ ${speed(up)}</span>
-      <span class="muted small">${limit == null ? "no limit" : `limit ${speed(limit)}`}</span><span class="push"></span>
+      <span class="muted small">${limit == null ? "no limit" : `limit ${speed(limit)}`}</span>${all && html`<span class="muted small" title=${range(all)}>all done ${clock(all.likely)}</span>`}<span class="push"></span>
       ${connected && qbt.network.vpn && html`<span class=${`small ${qbt.network.interface_up ? "ok-text" : "error-text"}`} title=${`Port ${qbt.network.listen_port}, ${qbt.network.status}`}>
         <${Icon} name="shield" size=${12} /> ${qbt.network.interface_up ? qbt.network.interface : "VPN is down"}</span>`}</div>
     ${qbt.link === "needs_login" && html`<div style="padding:0 14px 10px"><${SignIn} qbt=${qbt} act=${act} /></div>`}
     ${qbt.link === "offline" && html`<div class="mon-note warn-text"><${Icon} name="alert" size=${12} /> ${qbt.error}</div>`}
-    <div class="mon-tools"><div class="seg sm">${[["active", "In progress"], ["all", `All ${total}`]].map(([key, label]) => html`<button type="button" class=${filter === key ? "on" : ""} onClick=${() => setFilter(key)}>${label}</button>`)}</div>
-      <input class="input input-sm" type="search" placeholder="Search" value=${search} onInput=${(event) => setSearch(event.target.value)} aria-label="Search downloads" /></div>
-    <div class="mon-list">${items.slice(0, 80).map((item) => html`<${MonitorRow} key=${item.id} item=${item} open=${open === item.id}
+    <div class="mon-tools"><div class="seg sm">${[["active", "In progress"], ["all", `All ${total}`], star && ["starlink", "Starlink"]].filter(Boolean).map(([key, label]) => html`<button type="button" class=${showing === key ? "on" : ""} onClick=${() => setFilter(key)}>${label}</button>`)}</div>
+      ${showing !== "starlink" && html`<input class="input input-sm" type="search" placeholder="Search" value=${search} onInput=${(event) => setSearch(event.target.value)} aria-label="Search downloads" />`}</div>
+    ${showing === "starlink" ? html`<${StarlinkPanel} remote=${remote} star=${star} />` : html`<div class="mon-list">${items.slice(0, 80).map((item) => html`<${MonitorRow} key=${item.id} item=${item} open=${open === item.id}
         onOpen=${(keep) => setOpen(open === item.id && keep !== true ? null : item.id)} act=${act} />`)}
       ${items.length > 80 && html`<div class="mon-empty muted small">${items.length - 80} more; search to find them</div>`}
-      ${items.length === 0 && html`<div class="mon-empty muted">${search ? "Nothing matches" : "Nothing in progress"}</div>`}</div>
-    <a class="mon-more" href=${`${remote.base_url}/${connected ? "torrents" : "current"}`} target="_blank" rel="noopener">Open everything <${Icon} name="external" size=${12} /></a>
+      ${items.length === 0 && html`<div class="mon-empty muted">${search ? "Nothing matches" : "Nothing in progress"}</div>`}</div>`}
+    <a class="mon-more" href=${`${remote.base_url}/${showing === "starlink" ? "starlink" : connected ? "torrents" : "current"}`} target="_blank" rel="noopener">Open everything <${Icon} name="external" size=${12} /></a>
   </section>`;
 }

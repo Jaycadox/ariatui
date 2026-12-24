@@ -17,6 +17,7 @@ mod routing;
 mod schedule;
 mod servers;
 mod speed;
+mod starlink;
 mod state;
 mod torrent_engine;
 mod tui;

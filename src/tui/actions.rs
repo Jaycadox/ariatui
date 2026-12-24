@@ -47,6 +47,7 @@ impl App {
             Tab::Routing => self.routing_key(key),
             Tab::Webhooks => self.webhooks_key(key),
             Tab::WebUi => self.web_ui_key(key),
+            Tab::Starlink => self.starlink_key(key),
         }
     }
 
@@ -61,14 +62,22 @@ impl App {
         }
     }
 
+    /// The next tab, leaving out Starlink where there is none.
+    fn cycle_tab(&mut self, delta: isize) {
+        self.tab = self.tab.cycle(delta);
+        if self.tab == Tab::Starlink && !self.snapshot.starlink.present {
+            self.tab = self.tab.cycle(delta);
+        }
+    }
+
     fn global_key(&mut self, key: KeyEvent) -> bool {
         match key.code {
             KeyCode::Char('q') => self.quit(),
             KeyCode::Char('?') => self.open(Modal::Help),
             KeyCode::Char('M') => self.open_servers(),
-            KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => self.tab = self.tab.cycle(1),
-            KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => self.tab = self.tab.cycle(-1),
-            KeyCode::Char(digit @ '1'..='7') => {
+            KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => self.cycle_tab(1),
+            KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => self.cycle_tab(-1),
+            KeyCode::Char(digit @ '1'..='8') => {
                 self.tab = Tab::ALL[digit as usize - '1' as usize];
             }
             KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),

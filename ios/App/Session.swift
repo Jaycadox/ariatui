@@ -6,6 +6,7 @@ import SwiftUI
 final class QueueModel: ObservableObject {
     @Published fileprivate(set) var items: [Download] = []
     @Published fileprivate(set) var eta: [String: Double] = [:]
+    @Published fileprivate(set) var forecasts: [String: Forecast] = [:]
     @Published fileprivate(set) var queue = Queue()
     /// What a download is being asked to do until the daemon confirms it.
     @Published fileprivate(set) var pending: [String: String] = [:]
@@ -16,6 +17,11 @@ final class QueueModel: ObservableObject {
 final class TorrentModel: ObservableObject {
     @Published fileprivate(set) var items: [Torrent] = []
     fileprivate(set) var samples: [String: [Int64]] = [:]
+}
+
+/// The Starlink the device is behind, if it is.
+final class StarlinkModel: ObservableObject {
+    @Published fileprivate(set) var status: Starlink?
 }
 
 final class SpeedModel: ObservableObject {
@@ -68,6 +74,7 @@ final class Session: ObservableObject {
     let speed = SpeedModel()
     let history = HistoryModel()
     let config = ConfigModel()
+    let starlink = StarlinkModel()
 
     private let store: DeviceStore
     private var stream: EventStream?
@@ -166,6 +173,7 @@ final class Session: ObservableObject {
             set(Throughput(), speed, \.now)
             set(Throughput(), speed, \.own)
             set([:], queue, \.eta)
+            set([:], queue, \.forecasts)
         }
         let work = DispatchWorkItem { [weak self] in self?.connect() }
         retry = work
@@ -193,6 +201,8 @@ final class Session: ObservableObject {
     private func merge(_ event: StateEvent) {
         set(event.current ?? event.currentDelta?.applied(to: queue.items), queue, \.items)
         set(event.eta, queue, \.eta)
+        set(event.forecasts, queue, \.forecasts)
+        if let star = event.starlink { set(Optional(star), starlink, \.status) }
         set(event.queue, queue, \.queue)
         set(event.history ?? event.historyDelta?.applied(to: history.items), history, \.items)
         historyID = event.historyID ?? historyID
@@ -240,6 +250,8 @@ final class Session: ObservableObject {
     private func reset() {
         queue.items = []
         queue.eta = [:]
+        queue.forecasts = [:]
+        starlink.status = nil
         queue.queue = Queue()
         queue.pending = [:]
         queue.samples = [:]
@@ -277,7 +289,8 @@ final class Session: ObservableObject {
             torrents: config.torrents, routing: config.routing, webhook: config.webhook,
             access: config.access, throughput: nil, queue: queue.queue, current: queue.items,
             history: history.items, historyID: historyID, eta: nil, client: config.client,
-            warnings: config.warnings, qbt: config.qbt, qbtTorrents: torrents.items
+            warnings: config.warnings, qbt: config.qbt, qbtTorrents: torrents.items,
+            starlink: starlink.status
         )
         let url = Self.cacheURL(device)
         let task = UIApplication.shared.beginBackgroundTask()

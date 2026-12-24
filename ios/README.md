@@ -1,6 +1,6 @@
 # AriaTUI for iPhone
 
-A remote for machines running AriaTUI: queue, qBittorrent's torrents and settings, history, speed limits and schedule, folder rules, alerts, and access. Links and `.torrent` files shared to it, and magnet links you tap, are downloaded by the machine you choose, never by the phone. It is SwiftUI with no dependencies, for iOS 15.2 and later.
+A remote for machines running AriaTUI: queue, qBittorrent's torrents and settings, history, speed limits and schedule, Starlink, folder rules, alerts, and access. Links and `.torrent` files shared to it, and magnet links you tap, are downloaded by the machine you choose, never by the phone. It is SwiftUI with no dependencies, for iOS 15.2 and later.
 
 ## Install
 

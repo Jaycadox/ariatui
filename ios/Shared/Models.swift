@@ -376,9 +376,12 @@ struct StateEvent: Codable {
     var qbt: QbtStatus?
     var qbtTorrents: [Torrent]?
     var qbtDelta: TorrentDelta?
+    /// Missing from daemons older than these.
+    var starlink: Starlink?
+    var forecasts: [String: Forecast]?
 
     enum CodingKeys: String, CodingKey {
-        case daemon, scheduler, torrents, routing, queue, eta, client, warnings
+        case daemon, scheduler, torrents, routing, queue, eta, client, warnings, starlink, forecasts
         case engine = "aria2"
         case webhook = "webhooks"
         case access = "web_ui"

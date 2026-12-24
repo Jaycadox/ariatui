@@ -13,6 +13,7 @@ import { FileTree } from "./files.js";
 import { BuiltInTorrents } from "./settings.js";
 import { ConnectCard, QbtSettingsDialog } from "./qbt-settings.js";
 import { openAdd } from "./add.js";
+import { ForecastPanel } from "./forecast.js";
 
 /* ---------------- states ---------------- */
 // [label, badge look, progress look]
@@ -408,6 +409,7 @@ function Overview({ torrent, details, bar, onAsk }) {
       ${stat("Copies", torrent.availability?.toFixed(2) ?? "—", "among peers")}
     </div>
     ${series?.some(Boolean) && html`<${Sparkline} values=${series} width=${420} height=${44} color=${torrent.download_speed_bps ? "var(--success)" : "var(--info)"} />`}
+    <${ForecastPanel} gid=${`qbt:${torrent.hash}`} />
     <dl class="kv">
       <dt>Folder</dt><dd class="mono">${torrent.save_path} <button class="link" onClick=${() => onAsk({ kind: "move", torrents: [torrent] })}>Move</button></dd>
       <dt>Category</dt><dd>${torrent.category || html`<span class="muted">none</span>`} <button class="link" onClick=${() => onAsk({ kind: "labels", torrents: [torrent] })}>Change</button></dd>

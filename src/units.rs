@@ -1,3 +1,4 @@
+use chrono::{DateTime, Local};
 use color_eyre::eyre::{Result, bail};
 
 pub fn parse_limit(input: &str) -> Result<Option<u64>> {
@@ -95,6 +96,18 @@ pub fn format_eta(seconds: Option<u64>) -> String {
         (0, 0) => format!("{minutes:02}:{seconds:02}"),
         (0, _) => format!("{hours:02}:{minutes:02}:{seconds:02}"),
         _ => format!("{days}d {hours:02}h"),
+    }
+}
+
+/// The clock time that many seconds from now, with the day when that could be
+/// mistaken.
+pub fn clock(now: DateTime<Local>, seconds: u64) -> String {
+    let at = now + chrono::Duration::seconds(seconds as i64);
+    match (at.date_naive() - now.date_naive()).num_days() {
+        _ if seconds < 12 * 3600 => at.format("%H:%M").to_string(),
+        0 => at.format("%H:%M").to_string(),
+        1..7 => at.format("%a %H:%M").to_string(),
+        _ => at.format("%d %b").to_string(),
     }
 }
 

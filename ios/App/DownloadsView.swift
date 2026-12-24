@@ -34,7 +34,10 @@ struct DownloadsView: View {
         NavigationView {
             List {
                 if session.hasState {
-                    Section { SpeedHeader() }
+                    Section {
+                        SpeedHeader()
+                        StarlinkRow()
+                    }
                     if model.queue.batches.contains(where: { $0.target != nil }) {
                         BatchStrip(queue: model.queue)
                     }
@@ -257,9 +260,8 @@ struct DownloadRow: View {
 
     private var right: String {
         if let pending = pending { return pending }
-        if item.held { return "Held" }
-        guard item.status == .active, item.speed > 0 else { return item.statusText }
-        return [Format.speed(item.speed), Format.duration(eta)].compactMap { $0 }.joined(separator: " · ")
+        let state = item.held ? "Held" : item.status == .active && item.speed > 0 ? Format.speed(item.speed) : item.statusText
+        return [state, Format.duration(eta)].compactMap { $0 }.joined(separator: " · ")
     }
 }
 
@@ -268,6 +270,7 @@ private struct SpeedHeader: View {
     @EnvironmentObject private var session: Session
     @EnvironmentObject private var speed: SpeedModel
     @EnvironmentObject private var config: ConfigModel
+    @EnvironmentObject private var queue: QueueModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -284,6 +287,10 @@ private struct SpeedHeader: View {
                 SpeedMenu()
             }
             Sparkline(values: speed.samples).frame(height: 36)
+            if let all = queue.forecasts["all"], queue.forecasts.count > 2 {
+                Text("All \(queue.forecasts.count - 1) done around \(Forecast.clock(all.likely))")
+                    .font(.footnote).foregroundColor(.secondary).monospacedDigit()
+            }
         }
         .padding(.vertical, 6)
     }

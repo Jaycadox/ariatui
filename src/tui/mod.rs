@@ -14,6 +14,7 @@ mod keys;
 mod modal;
 mod plan;
 mod servers;
+mod starlink;
 mod torrents;
 mod view;
 mod widgets;

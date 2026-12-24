@@ -4,6 +4,7 @@ mod downloads;
 mod modal;
 mod scheduler;
 mod settings;
+mod starlink;
 mod torrents;
 
 use std::time::Instant;
@@ -41,7 +42,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
     ])
     .areas(frame.area());
 
-    frame.render_widget(tab_bar(app.tab, tabs.width), tabs);
+    frame.render_widget(tab_bar(app, tabs.width), tabs);
     frame.render_widget(status_line(app), status);
     if let Some(banner) = banner {
         frame.render_widget(banner, banner_area);
@@ -55,6 +56,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         Tab::Routing => settings::routing(frame, body, app),
         Tab::Webhooks => settings::webhooks(frame, body, app),
         Tab::WebUi => settings::web_ui(frame, body, app),
+        Tab::Starlink => starlink::draw(frame, body, app),
     }
     frame.render_widget(toast_line(app), toast);
     frame.render_widget(hint_line(app), hints);
@@ -64,16 +66,22 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
 }
 
 /// Tab names with their number keys; the badge is dropped on narrow terminals.
-fn tab_bar(selected: Tab, width: u16) -> Line<'static> {
+fn tab_bar(app: &App, width: u16) -> Line<'static> {
     let mut spans = Vec::new();
-    if width >= 96 {
+    let selected = app.tab;
+    if width >= 104 {
         let badge = Style::new()
             .fg(Color::Black)
             .bg(ACCENT)
             .add_modifier(Modifier::BOLD);
         spans.extend([Span::styled(" AriaTUI ", badge), Span::raw(" ")]);
     }
+    // With every tab there, 80 columns take some squeezing.
+    let (before, after) = if width >= 94 { (" ", " ") } else { ("", "") };
     for (index, tab) in Tab::ALL.into_iter().enumerate() {
+        if tab == Tab::Starlink && tab != selected && !app.snapshot.starlink.present {
+            continue;
+        }
         let style = if tab == selected {
             Style::new()
                 .fg(ACCENT)
@@ -82,7 +90,10 @@ fn tab_bar(selected: Tab, width: u16) -> Line<'static> {
             Style::new()
         };
         spans.push(Span::styled(format!(" {}", index + 1), DIM));
-        spans.push(Span::styled(format!(" {} ", tab.title()), style));
+        spans.push(Span::styled(
+            format!("{before}{}{after}", tab.title()),
+            style,
+        ));
     }
     Line::from(spans)
 }

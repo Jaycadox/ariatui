@@ -24,16 +24,15 @@ use super::{
     validate_bind_address,
 };
 use crate::{
-    api::{ApiError, DownloadStatus, ErrorCode, Request, SharedSchedule, Snapshot, WebClient},
-    eta::{ProjectionPhaseEnd, project_scheduled_eta},
-    links, routing,
+    api::{ApiError, ErrorCode, Payload, Request, SharedSchedule, Snapshot, WebClient},
+    eta, links, routing,
     routing::RoutingRule,
     units, webhook,
     webhook::PingMode,
 };
 
 /// Paths the app owns; each serves the app shell and routes client-side.
-const APP_PATHS: [&str; 7] = [
+const APP_PATHS: [&str; 8] = [
     "/current",
     "/history",
     "/scheduler",
@@ -41,6 +40,7 @@ const APP_PATHS: [&str; 7] = [
     "/routing",
     "/webhooks",
     "/web-ui",
+    "/starlink",
 ];
 
 struct Asset {
@@ -68,6 +68,8 @@ const ASSETS: &[Asset] = assets![
     "add.js",
     "files.js",
     "qbt-settings.js",
+    "forecast.js",
+    "starlink.js",
     "vendor/preact.js",
     "vendor/hooks.js",
     "vendor/htm.js",
@@ -138,19 +140,16 @@ async fn whoami(Extension(client): Extension<WebClient>) -> Json<WebClient> {
     Json(client)
 }
 
-/// Seconds left per gid, following the schedule and the queue.
+/// Seconds left per GID, as forecast.
 pub(super) fn eta_seconds(snapshot: &Snapshot) -> HashMap<&str, u64> {
-    let now = Local::now();
-    snapshot
-        .current_downloads
+    let downloads = snapshot.current_downloads.iter();
+    let plain = downloads.filter_map(|item| Some((item.gid.as_str(), item.eta_seconds?)));
+    let forecasts = snapshot
+        .forecasts
         .iter()
-        .filter(|item| item.total_bytes > 0)
-        .filter_map(|item| {
-            project_scheduled_eta(now, snapshot, item)
-                .map(|projection| projection.eta_seconds)
-                .or(item.eta_seconds)
-                .map(|eta| (item.gid.as_str(), eta))
-        })
+        .filter(|(gid, _)| *gid != eta::ALL);
+    plain
+        .chain(forecasts.map(|(gid, forecast)| (gid.as_str(), forecast.likely)))
         .collect()
 }
 
@@ -544,45 +543,17 @@ fn directories_preview(snapshot: &Snapshot) -> Value {
 /* ------------------------------------------------------------------------ */
 
 async fn projection(State(web): State<WebState>, Path(gid): Path<String>) -> Json<Value> {
-    let snapshot = web.handle.snapshot();
-    let Some(item) = snapshot
-        .current_downloads
-        .iter()
-        .find(|item| item.gid == gid)
-    else {
-        return Json(json!({ "projection": null, "held": false }));
+    let plan = match web.handle.request(Request::Forecast { gid }).await {
+        Ok(Some(Payload::Forecast(plan))) => json!({
+            "eta": plan.forecast.likely,
+            "forecast": plan.forecast,
+            "speed_now": plan.speed_now,
+            "phase_count": plan.phase_count,
+            "phases": plan.phases,
+        }),
+        _ => Value::Null,
     };
-    let projection = project_scheduled_eta(Local::now(), &snapshot, item).map(|projection| {
-        let phases = projection
-            .phases
-            .iter()
-            .map(|phase| {
-                let (end, peer) = match &phase.end {
-                    ProjectionPhaseEnd::HourBoundary => ("schedule", None),
-                    ProjectionPhaseEnd::PeerCompleted { name } => ("peer", Some(name.clone())),
-                    ProjectionPhaseEnd::SelectedCompleted => ("done", None),
-                };
-                json!({
-                    "start": phase.start_offset_seconds,
-                    "duration": phase.duration_seconds,
-                    "speed": phase.projected_item_speed_bps,
-                    "aggregate": phase.projected_aggregate_speed_bps,
-                    "peer_count": phase.peer_count,
-                    "peer_names": phase.peer_names,
-                    "end": end,
-                    "finished_peer": peer,
-                })
-            })
-            .collect::<Vec<_>>();
-        json!({
-            "eta": projection.eta_seconds,
-            "speed_now": projection.projected_now_speed_bps,
-            "phase_count": projection.phase_count,
-            "phases": phases,
-        })
-    });
-    let held = item.queue_held || item.status == DownloadStatus::Paused;
-    Json(json!({ "projection": projection, "held": held }))
+    Json(json!({ "projection": plan }))
 }
 
 #[cfg(test)]

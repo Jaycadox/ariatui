@@ -24,6 +24,7 @@ struct AriaTUIApp: App {
                 .environmentObject(session.speed)
                 .environmentObject(session.history)
                 .environmentObject(session.config)
+                .environmentObject(session.starlink)
         }
         .onChange(of: phase) { phase in
             switch phase {

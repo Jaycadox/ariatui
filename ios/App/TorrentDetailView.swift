@@ -22,6 +22,7 @@ struct TorrentDetailView: View {
         List {
             if let torrent = torrent {
                 Section { summary(torrent) }
+                if torrent.isDownloading { ForecastSection(gid: "qbt:\(hash)") }
                 Section {
                     Picker("Page", selection: $page) { ForEach(Page.allCases, id: \.self) { Text($0.rawValue).tag($0) } }
                         .pickerStyle(.segmented)

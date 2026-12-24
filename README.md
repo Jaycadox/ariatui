@@ -11,7 +11,8 @@ AriaTUI is a download manager for Linux: a background daemon that drives `aria2c
 - numbered download batches that run one at a time
 - manual or scheduled speed limits, with one plan for every day or one per weekday
 - schedules copied between your machines, or kept in sync
-- ETA projections that understand the schedule and the queue
+- finish times forecast from the whole queue, your schedule, and how your connection usually does
+- Starlink's speed, outages, view of the sky, devices, and mesh, when you are behind a dish
 - regex folder rules
 - automatic retries with backoff for failed downloads
 - Discord notifications
@@ -77,7 +78,7 @@ Press `?` in the TUI for this list.
 
 | Where | Keys |
 |---|---|
-| Everywhere | `q`/`Ctrl-C` quit · `Tab`/`Shift-Tab`, `h`/`l`, `←`/`→` switch tab · `1`–`7` jump to a tab · `j`/`k`, `↑`/`↓` move · `g`/`G` first/last · `M` switch server · `PgUp`/`PgDn` page · paste a link to add it |
+| Everywhere | `q`/`Ctrl-C` quit · `Tab`/`Shift-Tab`, `h`/`l`, `←`/`→` switch tab · `1`–`8` jump to a tab · `j`/`k`, `↑`/`↓` move · `g`/`G` first/last · `M` switch server · `PgUp`/`PgDn` page · paste a link to add it |
 | Current | `a` add link · `p`/`r` pause/resume · `Space` toggle pause · `c` cancel (uses your saved keep/delete choice) · `C` cancel and choose · `P`/`R` pause/resume all · `J`/`K` reorder · `b` set batch · `[`/`]` batch −/+ · `H` hold batch · `S` start batch · `Q` download slots · `/` search · `f` filter · `s` sort · `Enter` details |
 | History | `a` add link · `x` forget selected · `X` clear history · `/` search · `f` filter · `s` sort · `Enter` details |
 | Scheduler | `m`/`Space` manual/scheduled · `y` sync with a machine · `Enter`/`e` edit the selected row · `r` new range · `d`/`u` make unlimited |
@@ -86,6 +87,7 @@ Press `?` in the TUI for this list.
 | Routing | `a` add rule · `Enter`/`e` edit (including the default folder) · `d` delete · `J`/`K` reorder · `t` test a file name |
 | Webhooks | `Enter`/`e` edit · `t` send a test |
 | Web UI | `m`/`Space` enable/disable · `p` pair a phone · `Enter`/`e` edit listener · `t` toggle tailnet access · `a` add trusted network · `A` add allowed host · `d` remove selected |
+| Starlink | `d` devices, events, sky · `w` time range · `e` all events · `A` outage alerts · `m` on/off |
 | Dialogs | `Enter` save · `Tab`/`↑`/`↓` next field · `←`/`→`/`Space` change a choice · `Ctrl-U`/`Ctrl-W` clear line/word · `Esc` cancel |
 
 The TUI never exits on errors: failed actions show a message, and if the daemon goes away it keeps the last state on screen and reconnects on its own.
@@ -94,7 +96,13 @@ The TUI never exits on errors: failed actions show a message, and if the daemon 
 
 Displayed speeds come from byte-counter deltas rather than aria2's instantaneous sample: isolated outliers are rejected, fast and slow averages are blended, and sustained changes become the new baseline. Short stalls decay smoothly; long stalls clear the ETA. Pauses and holds reset sampling so idle time is never averaged in.
 
-In scheduled mode the ETA is a queue simulation: it accounts for hourly caps, your usual Internet speed, measured utilization, slot backfilling, batch order, held downloads, and bandwidth freed as other downloads finish. Manually paused downloads are never assumed to resume. Schedule boundaries follow local time, including DST changes.
+Times left come from playing the whole queue forward 96 times over a connection that behaves like yours does. Each run follows the hourly limits, slots, batches in order, downloads that finish and free their share, servers that are no faster, qBittorrent's part of the limit, and outages. You get the likely time, the range four out of five runs land in, what holds the download back, and what to expect step by step. A size the server gave when you added a link counts before aria2 has started it.
+
+The daemon learns how your connection does at each hour and how far off its earlier forecasts were, and corrects for both. It keeps that in `eta-model.json`; delete the file to start over. Downloads you paused yourself, or whose size nobody knows, get no forecast.
+
+In simulated queues with batches, fluctuating lines, evening slowdowns, and outages, the forecast is typically 7.5% off, against 19% for size divided by speed. `cargo test --release forecasts_hold_up` repeats that measurement.
+
+`ariatui download forecast` lists when everything will be done, and `--gid` shows one download's steps.
 
 ### Sharing a schedule between machines
 
@@ -134,6 +142,22 @@ Once it is connected:
 qBittorrent's settings are available from every UI and with `ariatui qbittorrent settings`, except those that run programs or concern its own web UI.
 
 Discord alerts cover torrents that were added through AriaTUI.
+
+## Starlink
+
+If the machine running AriaTUI is behind a Starlink dish, every UI shows it: a Starlink page in the web UI, a tab in the TUI, a tab in the Firefox extension's popup, a screen in the iPhone app, and `ariatui starlink` on the command line. Without a dish, none of them mention it.
+
+- **Connection**: current download and upload, ping, lost pings, power, and charts of the last 15 minutes, 3 hours, day, week, or month
+- **Sky**: what blocks the dish's view, where it points, and which way to turn it
+- **Network**: the router and mesh nodes, with each device's speed, signal, and total. The router doesn't measure wired devices.
+- **Events**: outages with their cause and length, warnings, and devices that moved about
+- **Alerts**: anything the dish or router complains about, and optionally a Discord message after an outage of 30 seconds or more
+
+The daemon asks the dish (`192.168.100.1`) and router over your own network, without an account, and sends nothing anywhere. It looks for a dish every minute and a half, reads it every 10 seconds, and every 2 while someone looks. If yours has other addresses, set them in the page's settings or with `ariatui starlink set --dish … --router …`. In bypass mode there is no router to ask, so devices and mesh are missing.
+
+It only reads. Current firmware refuses changes that don't come through Starlink's own app. The dish remembers 15 minutes, so longer charts start on the day you install this. Outages the dish has recorded also go into the download forecasts.
+
+SpaceX doesn't document this interface. The field numbers follow [Dishylink](https://github.com/DaveyHert/dishylink) (MIT).
 
 ## Other servers
 
@@ -210,6 +234,8 @@ Install the generated `.xpi`, then right-click any link, image, or video and cho
 ~/.local/state/ariatui/queue-state.json  batch numbers and holds
 ~/.local/state/ariatui/retry-state.json  pending retries
 ~/.local/state/ariatui/qbittorrent.json  qBittorrent's address and login (private to you)
+~/.local/state/ariatui/eta-model.json  what the forecasts learned about your connection
+~/.local/state/ariatui/starlink-history.bin  a month of the Starlink connection
 ~/.local/state/ariatui/servers.json  other servers you manage from here
 $XDG_RUNTIME_DIR/ariatui/            the daemon socket and lock (private to you)
 ```

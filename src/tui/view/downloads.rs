@@ -10,8 +10,8 @@ use ratatui::{
 
 use super::split_details;
 use crate::{
-    api::{DownloadItem, Snapshot},
-    eta::{ProjectionPhaseEnd, ScheduledEtaPhase, project_scheduled_eta},
+    api::DownloadItem,
+    eta::{ALL, Forecast, Phase},
     tui::{
         app::App,
         keys::Tab,
@@ -20,7 +20,7 @@ use crate::{
             status_word,
         },
     },
-    units::{format_bytes, format_bytes_per_sec, format_eta, format_percent},
+    units::{clock, format_bytes, format_bytes_per_sec, format_eta, format_percent},
 };
 
 pub fn current(frame: &mut Frame<'_>, area: Rect, app: &App) {
@@ -39,13 +39,9 @@ pub fn current(frame: &mut Frame<'_>, area: Rect, app: &App) {
         bar,
     );
 
-    let now = Local::now();
     let rows = items
         .iter()
         .map(|item| {
-            let eta = project_scheduled_eta(now, &app.snapshot, item)
-                .map(|projection| projection.eta_seconds)
-                .or(item.eta_seconds);
             Row::new(vec![
                 Cell::from(status_word(item)).style(status_style(item)),
                 Cell::from(batch_label(item.batch)),
@@ -53,7 +49,7 @@ pub fn current(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 Cell::from(format_percent(item.progress())),
                 Cell::from(sizes(item)),
                 Cell::from(format_bytes_per_sec(item.download_speed_bps)),
-                Cell::from(format_eta(eta)),
+                Cell::from(format_eta(item.eta_seconds)),
                 Cell::from(
                     item.connections
                         .map_or_else(|| "-".into(), |n| n.to_string()),
@@ -65,7 +61,7 @@ pub fn current(frame: &mut Frame<'_>, area: Rect, app: &App) {
     render_table(
         frame,
         list,
-        panel(format!(" Current ({}) ", items.len())),
+        panel(format!(" Current ({}) ", items.len())).title_bottom(all_done(app)),
         &[
             "Status", "Batch", "Name", "Done", "Size", "Speed", "ETA", "Conn",
         ],
@@ -83,8 +79,23 @@ pub fn current(frame: &mut Frame<'_>, area: Rect, app: &App) {
         Some(app.selected(Tab::Current)),
     );
     if let Some(area) = details_area {
-        details(frame, area, app.selected_download(), &app.snapshot);
+        details(frame, area, app);
     }
+}
+
+/// When the last of everything will be done.
+fn all_done(app: &App) -> Line<'static> {
+    let forecasts = &app.snapshot.forecasts;
+    let Some(all) = forecasts.get(ALL).filter(|_| forecasts.len() > 2) else {
+        return Line::default();
+    };
+    let count = forecasts.len() - 1;
+    let text = format!(
+        " {count} done around {} ({}) ",
+        clock(Local::now(), all.likely),
+        format_eta(Some(all.likely))
+    );
+    Line::from(text).right_aligned()
 }
 
 pub fn history(frame: &mut Frame<'_>, area: Rect, app: &App) {
@@ -134,7 +145,7 @@ pub fn history(frame: &mut Frame<'_>, area: Rect, app: &App) {
         Some(app.selected(Tab::History)),
     );
     if let Some(area) = details_area {
-        details(frame, area, app.selected_download(), &app.snapshot);
+        details(frame, area, app);
     }
 }
 
@@ -168,9 +179,9 @@ fn sizes(item: &DownloadItem) -> String {
 
 const LABEL: usize = 13;
 
-fn details(frame: &mut Frame<'_>, area: Rect, item: Option<&DownloadItem>, snapshot: &Snapshot) {
+fn details(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let block = panel(" Details ");
-    let Some(item) = item else {
+    let Some(item) = app.selected_download() else {
         frame.render_widget(
             Paragraph::new(Span::styled("Nothing selected", DIM)).block(block),
             area,
@@ -178,7 +189,7 @@ fn details(frame: &mut Frame<'_>, area: Rect, item: Option<&DownloadItem>, snaps
         return;
     };
     let now = Local::now();
-    let projection = project_scheduled_eta(now, snapshot, item);
+    let forecast = app.snapshot.forecasts.get(&item.gid);
     let mut lines = vec![
         Line::from(Span::styled(item.name.clone(), BOLD)),
         kv(
@@ -208,13 +219,9 @@ fn details(frame: &mut Frame<'_>, area: Rect, item: Option<&DownloadItem>, snaps
             format_bytes_per_sec(item.upload_speed_bps),
         ));
     }
-    lines.push(kv("ETA", LABEL, format_eta(item.eta_seconds)));
-    if let Some(projection) = &projection {
-        lines.push(kv(
-            "Scheduled ETA",
-            LABEL,
-            format_eta(Some(projection.eta_seconds)),
-        ));
+    match forecast {
+        Some(forecast) => lines.extend(forecast_lines(now, forecast, LABEL)),
+        None => lines.push(kv("Time left", LABEL, format_eta(item.eta_seconds))),
     }
     lines.extend([
         kv("Batch", LABEL, batch_label(item.batch)),
@@ -265,23 +272,19 @@ fn details(frame: &mut Frame<'_>, area: Rect, item: Option<&DownloadItem>, snaps
             lines.push(kv("Part of", LABEL, parent.clone()));
         }
     }
-    if let Some(projection) = projection.filter(|p| !p.phases.is_empty()) {
-        const SHOWN: usize = 4;
+    if let Some(plan) = app.plan(&item.gid).filter(|plan| plan.phases.len() > 1) {
+        const SHOWN: usize = 6;
         lines.push(Line::default());
-        lines.push(Line::from(Span::styled("Bandwidth phases", BOLD)));
-        for phase in projection.phases.iter().take(SHOWN) {
-            lines.push(Line::from(vec![
-                Span::styled(format!("{:<13} ", phase_range(now, phase)), DIM),
-                Span::raw(format!(
-                    "{:>12}  ",
-                    format_bytes_per_sec(phase.projected_item_speed_bps)
-                )),
-                Span::styled(phase_summary(phase), DIM),
-            ]));
-        }
-        if projection.phase_count > SHOWN {
+        lines.push(Line::from(Span::styled("What to expect", BOLD)));
+        lines.extend(
+            plan.phases
+                .iter()
+                .take(SHOWN)
+                .map(|phase| phase_line(now, phase)),
+        );
+        if plan.phase_count > SHOWN {
             lines.push(Line::from(Span::styled(
-                format!("+{} more phases", projection.phase_count - SHOWN),
+                format!("+{} more changes", plan.phase_count - SHOWN),
                 DIM,
             )));
         }
@@ -294,48 +297,51 @@ fn details(frame: &mut Frame<'_>, area: Rect, item: Option<&DownloadItem>, snaps
     );
 }
 
-fn phase_range(now: DateTime<Local>, phase: &ScheduledEtaPhase) -> String {
-    let clock = |offset: u64| {
-        let at = now + chrono::Duration::seconds(offset as i64);
-        if at.date_naive() == now.date_naive() {
-            at.format("%H:%M").to_string()
-        } else {
-            at.format("%a %H:%M").to_string()
-        }
-    };
-    let start = match phase.start_offset_seconds {
-        0 => "now".to_string(),
-        offset => clock(offset),
-    };
-    let end = match phase.end {
-        ProjectionPhaseEnd::SelectedCompleted => "done".to_string(),
-        _ => clock(phase.start_offset_seconds + phase.duration_seconds),
-    };
-    format!("{start}–{end}")
+/// A moment some seconds from now, with the day if it isn't today.
+/// When it will be done and what that depends on.
+pub(super) fn forecast_lines(
+    now: DateTime<Local>,
+    forecast: &Forecast,
+    label: usize,
+) -> Vec<Line<'static>> {
+    let mut lines = vec![
+        kv("Time left", label, format_eta(Some(forecast.likely))),
+        kv(
+            "Done around",
+            label,
+            format!(
+                "{}, between {} and {}",
+                clock(now, forecast.likely),
+                clock(now, forecast.early),
+                clock(now, forecast.late)
+            ),
+        ),
+    ];
+    if let Some(starts) = forecast.starts.filter(|starts| *starts > 5) {
+        lines.push(kv("Starts around", label, clock(now, starts)));
+    }
+    lines.push(kv("Waits for", label, forecast.holds_back.reason()));
+    lines
 }
 
-fn phase_summary(phase: &ScheduledEtaPhase) -> String {
-    let names = {
-        let shown = phase.peer_names.iter().take(2).cloned().collect::<Vec<_>>();
-        let more = phase.peer_count.saturating_sub(shown.len());
-        let mut names = shown.join(", ");
-        if more > 0 {
-            names.push_str(&format!(
-                "{}+{more} more",
-                if names.is_empty() { "" } else { ", " }
-            ));
-        }
-        names
+fn phase_line(now: DateTime<Local>, phase: &Phase) -> Line<'static> {
+    let start = match phase.start {
+        0 => "now".to_string(),
+        seconds => clock(now, seconds),
     };
-    let sharing = match (phase.projected_item_speed_bps, phase.peer_count) {
-        (0, 0) => "waiting for its batch".to_string(),
-        (0, _) => format!("queued behind {names}"),
-        (_, 0) => "full share".to_string(),
-        _ => format!("shared with {names}"),
+    let why = match (phase.end.as_str(), &phase.finished_peer) {
+        ("done", _) => "until it's done".to_string(),
+        ("peer", Some(name)) => format!("until {name} is done"),
+        ("schedule", _) => "until the limit changes".to_string(),
+        _ => "as the line usually goes".to_string(),
     };
-    match &phase.end {
-        ProjectionPhaseEnd::HourBoundary => format!("{sharing}, until the limit changes"),
-        ProjectionPhaseEnd::PeerCompleted { name } => format!("{sharing}, until {name} finishes"),
-        ProjectionPhaseEnd::SelectedCompleted => sharing,
-    }
+    let speed = match phase.speed {
+        0 => "waiting".to_string(),
+        speed => format_bytes_per_sec(speed),
+    };
+    Line::from(vec![
+        Span::styled(format!("{start:<10} "), DIM),
+        Span::raw(format!("{speed:>12}  ")),
+        Span::styled(why, DIM),
+    ])
 }

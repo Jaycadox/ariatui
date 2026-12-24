@@ -1,7 +1,7 @@
 // Downloads: live queue, batches, inline edits, drag ordering, live add flow.
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
-  html, Icon, appState, samples, useStore, useAction, usePreview, useHotkey, useLocal, getJson, request, updateSettings,
+  html, Icon, appState, samples, useStore, useAction, usePreview, useHotkey, useLocal, request, updateSettings,
   toast, toastError, formatBytes, formatSpeed, formatEta, pct, pctLabel, batchLabel, parseBatch, plural, copyText,
   statusOf, matchesSearch,
 } from "./lib.js";
@@ -10,6 +10,7 @@ import {
   Spinner, Kbd, SearchBox, SortSelect, Highlight,
 } from "./components.js";
 import { openAdd } from "./add.js";
+import { ForecastPanel, QueueForecast, forecastTip } from "./forecast.js";
 
 const FILTERS = [
   { value: "all", label: "All", test: () => true },
@@ -136,7 +137,7 @@ export function DownloadsPage() {
 function Batches() {
   const { queue } = useStore(appState);
   const [busy, run] = useAction();
-  if (!queue.batches.length) return null;
+  if (!queue.batches.length) return html`<${QueueForecast} />`;
   const batchAction = (method, batch, message) =>
     run(`${method}-${batch.target}`, async () => {
       await request(method, { target: batch.target });
@@ -167,6 +168,7 @@ function Batches() {
         </${Popover}>
       </span>`;
     })}
+    <${QueueForecast} inline />
   </div>`;
 }
 
@@ -244,7 +246,7 @@ function DownloadRows({ items, reorderable, selected, pending, needle, onSelect,
         <${Sparkline} values=${series[item.gid]} width=${40} height=${14} color=${item.status === "active" ? "var(--success)" : "#525252"} />
         <span class=${speed ? "" : "muted"}>${speed || "—"}</span>
       </span>
-      <span class="dl-cell dim">${formatEta(state.eta[item.gid])}</span>
+      <span class="dl-cell dim" title=${forecastTip(state.forecasts[item.gid])}>${formatEta(state.eta[item.gid])}</span>
       <span class="dl-meta-m">
         <span>${pctLabel(progress)}</span><span>${speed || status}</span>
         <span>${formatEta(state.eta[item.gid])}</span><span>batch ${batchLabel(item.batch)}</span>
@@ -300,46 +302,10 @@ function BatchInput({ item }) {
   </span>`;
 }
 
-const PHASE_COLORS = { schedule: "#3987e5", peer: "#199e70", done: "#c98500" };
-const PHASE_NAMES = { schedule: "until the schedule changes", peer: "until a peer finishes", done: "finishes" };
-
-function phaseNote(phase) {
-  if (phase.speed === 0) return "waiting for its batch";
-  const shared = phase.peer_count
-    ? `shared with ${phase.peer_names.slice(0, 2).join(", ")}${phase.peer_count > 2 ? ` +${phase.peer_count - 2}` : ""}`
-    : "full share";
-  return phase.finished_peer ? `${shared} · until ${phase.finished_peer} ends` : shared;
-}
-
-/** The schedule-aware projection, refetched at most every 1.5 s while state changes. */
-function useProjection(gid) {
-  const state = useStore(appState);
-  const [projection, setProjection] = useState(null);
-  const lastFetch = useRef(0);
-  useEffect(() => {
-    setProjection(null);
-    lastFetch.current = 0;
-  }, [gid]);
-  useEffect(() => {
-    if (Date.now() - lastFetch.current < 1500) return undefined;
-    lastFetch.current = Date.now();
-    const controller = new AbortController();
-    getJson(`/api/downloads/${encodeURIComponent(gid)}/projection`, controller.signal)
-      .then((data) => setProjection(data.projection))
-      .catch(() => {});
-    return () => controller.abort();
-  }, [gid, state]);
-  return projection;
-}
-
 function Details({ item, onClose, onToggle, onCancel, pending }) {
   const series = useStore(samples).items[item.gid];
-  const projection = useProjection(item.gid);
   const progress = pct(item);
   const status = statusOf(item);
-  const total = projection ? Math.max(1, ...projection.phases.map((phase) => phase.start + phase.duration)) : 1;
-  const now = Date.now();
-  const clock = (offset) => new Date(now + offset * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
   return html`<${Card} class="detail">
     <div class="card-head">
@@ -363,8 +329,8 @@ function Details({ item, onClose, onToggle, onCancel, pending }) {
         <${Button} size="sm" variant="outline" icon="x" class="danger" disabled=${!!pending} onClick=${() => onCancel(item)}>Cancel</${Button}>
         ${item.source_uri && html`<${Button} size="sm" variant="ghost" icon="copy" onClick=${() => copyText(item.source_uri, "Link copied")}>Link</${Button}>`}
       </div>
+      <${ForecastPanel} gid=${item.gid} />
       <dl class="kv">
-        <dt>ETA</dt><dd>${formatEta(item.eta_seconds)} <span class="muted">now</span>${projection && html` · ${formatEta(projection.eta)} <span class="muted">on schedule</span>`}</dd>
         <dt>Realtime</dt><dd>${formatSpeed(item.realtime_download_speed_bps)}</dd>
         ${item.connections != null && html`<dt>Peers</dt><dd>${item.connections}${item.num_seeders != null ? ` · ${item.num_seeders} seeders` : ""}</dd>`}
         <dt>Path</dt><dd class="mono">${item.primary_path || "—"}</dd>
@@ -373,22 +339,6 @@ function Details({ item, onClose, onToggle, onCancel, pending }) {
         <dt>GID</dt><dd class="mono">${item.gid}</dd>
         ${item.error_message && html`<dt>Error</dt><dd class="err">${item.error_message}</dd>`}
       </dl>
-      ${projection?.phases.length > 0 && html`<div class="col" style="gap:8px">
-        <div class="row"><strong style="font-size:12.5px">Projected on schedule</strong><span class="grow"></span>
-          <span class="muted tabular">${formatSpeed(projection.speed_now)} now</span></div>
-        <div class="phase-bar" role="img" aria-label="Projected download phases">
-          ${projection.phases.map((phase) => html`<span data-tip=${`${clock(phase.start)}–${clock(phase.start + phase.duration)} · ${formatSpeed(phase.speed)}`}
-            style=${`flex:${Math.max(phase.duration / total, 0.02)};background:${PHASE_COLORS[phase.end]}`}></span>`)}
-        </div>
-        <div class="legend">${Object.entries(PHASE_NAMES).map(([key, label]) => html`<span><i style=${`background:${PHASE_COLORS[key]}`}></i>${label}</span>`)}</div>
-        <ul class="phase-list">
-          ${projection.phases.slice(0, 8).map((phase) => html`<li><i style=${`background:${PHASE_COLORS[phase.end]}`}></i>
-            <span>${phase.start ? clock(phase.start) : "now"}–${phase.end === "done" ? "done" : clock(phase.start + phase.duration)}</span>
-            <span>${formatSpeed(phase.speed)}</span>
-            <span class="muted truncate">${phaseNote(phase)}</span></li>`)}
-          ${projection.phase_count > 8 && html`<li><i></i><span class="muted">+${projection.phase_count - 8} more phases</span></li>`}
-        </ul>
-      </div>`}
     </div>
   </${Card}>`;
 }

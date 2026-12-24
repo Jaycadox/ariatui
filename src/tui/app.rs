@@ -14,6 +14,7 @@ use super::{
     modal::{Modal, ModalState, SyncChoice},
     plan,
     servers::ServerJob,
+    starlink::{StarPane, StarView},
     torrents::TorrentsView,
 };
 use crate::{
@@ -21,6 +22,7 @@ use crate::{
         AddDownload, ApiError, DownloadItem, Payload, Request, Snapshot, TorrentDownloadSnapshot,
     },
     client::Reply,
+    eta::Plan,
     list_view::{self, CurrentFilter, CurrentSort, HistoryFilter, HistorySort},
     servers::{Server, ServerBook},
 };
@@ -59,6 +61,12 @@ pub enum ReplyTo {
     },
     /// Details of the selected torrent, asked for in the background.
     Details,
+    /// The expected future of a download, likewise.
+    Plan {
+        gid: String,
+    },
+    /// Something for the Starlink tab.
+    Starlink,
     /// Fill the open settings dialog.
     Preferences {
         id: u64,
@@ -120,6 +128,9 @@ pub struct App {
     pub current: ListView<CurrentFilter, CurrentSort>,
     pub history: ListView<HistoryFilter, HistorySort>,
     pub torrents: TorrentsView,
+    pub star: StarView,
+    plan: Option<(String, Plan)>,
+    plan_asked: Option<(String, Instant)>,
     selections: [Selection; Tab::ALL.len()],
     pub routing_test: TextInput,
     pub editing_routing_test: bool,
@@ -153,6 +164,9 @@ impl App {
                 sort: HistorySort::Recent,
             },
             torrents: TorrentsView::default(),
+            star: StarView::default(),
+            plan: None,
+            plan_asked: None,
             selections: Default::default(),
             routing_test: TextInput::default(),
             editing_routing_test: false,
@@ -211,6 +225,9 @@ impl App {
         self.modal = None;
         self.toast = None;
         self.torrents.forget();
+        self.star = StarView::default();
+        self.plan = None;
+        self.plan_asked = None;
         self.outgoing.clear();
         self.sync_selections();
     }
@@ -224,6 +241,8 @@ impl App {
             self.toast = None;
         }
         self.refresh_details(now);
+        self.refresh_plan(now);
+        self.refresh_starlink(now);
     }
 
     pub fn on_reply(&mut self, to: ReplyTo, result: Result<Reply, ApiError>) {
@@ -266,6 +285,13 @@ impl App {
                 Err(error) => self.fail_modal(id, error),
             },
             // Only a background look; the list says when something is wrong.
+            ReplyTo::Plan { gid } => {
+                self.plan = match result {
+                    Ok(Some(Payload::Forecast(plan))) => Some((gid, plan)),
+                    _ => None,
+                };
+            }
+            ReplyTo::Starlink => self.got_starlink(result),
             ReplyTo::Details => self.got_details(result.ok().flatten()),
             ReplyTo::Preferences { id } => match result {
                 Ok(payload) => self.got_preferences(id, payload),
@@ -287,6 +313,36 @@ impl App {
                     Err(error) => self.fail_modal(id, error),
                 }
             }
+        }
+    }
+
+    /// What is expected of a download, if that is the one asked about.
+    pub fn plan(&self, gid: &str) -> Option<&Plan> {
+        self.plan
+            .as_ref()
+            .filter(|(known, _)| known == gid)
+            .map(|(_, plan)| plan)
+    }
+
+    /// Ask now and then how the selected download is expected to go on.
+    fn refresh_plan(&mut self, now: Instant) {
+        const EVERY: Duration = Duration::from_secs(3);
+        if self.tab != Tab::Current || !self.show_details {
+            return;
+        }
+        let Some(gid) = self.selected_download().map(|item| item.gid.clone()) else {
+            return;
+        };
+        let fresh = self
+            .plan_asked
+            .as_ref()
+            .is_some_and(|(asked, at)| *asked == gid && now.duration_since(*at) < EVERY);
+        if !fresh && self.snapshot.forecasts.contains_key(&gid) {
+            self.plan_asked = Some((gid.clone(), now));
+            self.push(Outgoing {
+                request: Request::Forecast { gid: gid.clone() },
+                reply: ReplyTo::Plan { gid },
+            });
         }
     }
 
@@ -489,6 +545,19 @@ impl App {
                 .chain(std::iter::once("\0default".to_string()))
                 .collect(),
             Tab::Webhooks => Vec::new(),
+            Tab::Starlink => match self.star.pane {
+                StarPane::Devices => {
+                    let devices = self.star.network.iter().flat_map(|n| &n.devices);
+                    devices.map(|device| device.id.clone()).collect()
+                }
+                StarPane::Events => {
+                    let events = self.star.shown_events();
+                    events
+                        .map(|event| format!("{}{}", event.at, event.title))
+                        .collect()
+                }
+                StarPane::Sky => Vec::new(),
+            },
             Tab::WebUi => s
                 .web_ui
                 .trusted_networks

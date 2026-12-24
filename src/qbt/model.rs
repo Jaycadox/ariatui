@@ -63,6 +63,8 @@ pub struct QbtSnapshot {
     pub speed: QbtSpeed,
     pub default_save_path: String,
     pub queueing: bool,
+    /// How many torrents download at once, if that is limited.
+    pub download_slots: Option<u32>,
     pub categories: Vec<QbtCategory>,
     pub tags: Vec<String>,
 }

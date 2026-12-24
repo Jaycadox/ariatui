@@ -5,6 +5,7 @@ struct SettingsView: View {
     @EnvironmentObject private var session: Session
     @EnvironmentObject private var config: ConfigModel
     @EnvironmentObject private var model: QueueModel
+    @EnvironmentObject private var star: StarlinkModel
 
     var body: some View {
         NavigationView {
@@ -50,6 +51,7 @@ struct SettingsView: View {
                     row("Built-in torrents", "point.3.connected.trianglepath.dotted", config.torrents.mode == .off ? "" : "Streaming")
                 }
                 NavigationLink { QbtSettingsView() } label: { row("qBittorrent", "shippingbox", qbtText) }
+                NavigationLink { StarlinkView() } label: { row("Starlink", "antenna.radiowaves.left.and.right", star.status?.present == true ? star.status?.summary ?? "" : "Not found") }
                 NavigationLink { WebhookView(webhook: config.webhook) } label: {
                     row("Discord alerts", "bell", config.webhook.url.isEmpty ? "Off" : "On")
                 }

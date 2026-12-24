@@ -10,10 +10,11 @@ pub enum Tab {
     Routing,
     Webhooks,
     WebUi,
+    Starlink,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 7] = [
+    pub const ALL: [Tab; 8] = [
         Tab::Current,
         Tab::History,
         Tab::Scheduler,
@@ -21,6 +22,7 @@ impl Tab {
         Tab::Routing,
         Tab::Webhooks,
         Tab::WebUi,
+        Tab::Starlink,
     ];
 
     pub fn index(self) -> usize {
@@ -36,6 +38,7 @@ impl Tab {
             Self::Routing => "Routing",
             Self::Webhooks => "Webhooks",
             Self::WebUi => "Web UI",
+            Self::Starlink => "Starlink",
         }
     }
 
@@ -104,6 +107,13 @@ impl Tab {
                 ("A", "add allowed host"),
                 ("d", "remove selected"),
             ],
+            Self::Starlink => &[
+                ("d", "devices/events/sky"),
+                ("w", "time range"),
+                ("e", "all events"),
+                ("A", "outage alerts"),
+                ("m", "on/off"),
+            ],
         }
     }
 }
@@ -139,7 +149,7 @@ pub const GLOBAL_KEYS: &[(&str, &str)] = &[
     ("?", "help"),
     ("M", "switch server"),
     ("tab/shift-tab, h/l, ←/→", "switch tab"),
-    ("1-7", "jump to tab"),
+    ("1-8", "jump to tab"),
     ("j/k, ↑/↓", "move"),
     ("g/G, home/end", "first/last"),
     ("pgup/pgdn", "page"),

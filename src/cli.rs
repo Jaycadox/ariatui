@@ -5,6 +5,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use crate::{
     api::PairVia,
     qbt::model::{QueuePlace, TorrentsTo},
+    starlink::model::Window,
 };
 
 #[derive(Debug, Parser)]
@@ -117,6 +118,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: QbtCommands,
     },
+    /// The Starlink dish and router this machine is connected to.
+    Starlink {
+        #[command(subcommand)]
+        command: StarlinkCommands,
+    },
     Web {
         #[command(subcommand)]
         command: WebCommands,
@@ -185,6 +191,12 @@ pub enum DownloadCommands {
         until: String,
         #[arg(long = "wait-timeout", default_value = "1h")]
         wait_timeout: String,
+    },
+    /// When downloads and torrents will be done, and what holds them back.
+    Forecast {
+        /// Only this one, step by step. A torrent's is `qbt:<hash>`.
+        #[arg(long)]
+        gid: Option<String>,
     },
     /// Move a queued download up (negative) or down the queue.
     Move {
@@ -656,6 +668,53 @@ pub enum StreamingModeArg {
     Off,
     StartFirst,
     StartAndEndFirst,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum StarlinkCommands {
+    /// Whether it is online, how fast it is, and what is wrong.
+    Status {
+        #[arg(long)]
+        watch: bool,
+        #[arg(long, default_value = "2s")]
+        interval: String,
+    },
+    /// Speed, ping, lost pings, and power over time.
+    History {
+        #[arg(long, value_enum, default_value = "24h")]
+        window: Window,
+    },
+    /// Outages and warnings, newest first.
+    Events {
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        /// Only times the connection was down.
+        #[arg(long)]
+        outages: bool,
+        /// Also devices that moved about and the like.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Devices on the router, busiest first.
+    Devices,
+    /// The router and its mesh nodes.
+    Mesh,
+    /// What blocks the dish's view, and where it should point.
+    Sky,
+    Set {
+        /// Look for a dish at all.
+        #[arg(long)]
+        enabled: Option<OnOffArg>,
+        /// Tell Discord about outages.
+        #[arg(long)]
+        alerts: Option<OnOffArg>,
+        /// The dish's address; empty for the usual one.
+        #[arg(long)]
+        dish: Option<String>,
+        /// The router's address; empty for the usual one.
+        #[arg(long)]
+        router: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Subcommand)]

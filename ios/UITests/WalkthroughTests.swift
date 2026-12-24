@@ -322,4 +322,49 @@ final class WalkthroughTests: XCTestCase {
         shot("shared")
         XCTAssert(found, "the shared link didn't arrive")
     }
+
+    /// Forecasts and Starlink. Needs a daemon with downloads behind a dish.
+    func testStarlinkAndForecasts() throws {
+        app.launch()
+        if app.buttons["Enter an address instead"].waitForExistence(timeout: 2) {
+            app.buttons["Enter an address instead"].tap()
+            let field = app.textFields.firstMatch
+            wait(field)
+            field.tap()
+            field.typeText(address)
+            app.buttons["Next"].firstMatch.tap()
+            wait(app.buttons["Add device"])
+            sleep(2)
+            app.buttons["Add device"].tap()
+        }
+        let row = app.staticTexts["Starlink"].firstMatch
+        guard row.waitForExistence(timeout: 10) else { throw XCTSkip("no Starlink there") }
+        sleep(3)
+        shot("star-downloads")
+        row.tap()
+        wait(app.navigationBars["Starlink"])
+        sleep(5)
+        shot("star-1")
+        for page in 2...5 {
+            app.swipeUp()
+            sleep(1)
+            shot("star-\(page)")
+        }
+        app.navigationBars["Starlink"].buttons["Starlink settings"].tap()
+        wait(app.navigationBars["Starlink settings"])
+        shot("star-settings")
+        app.buttons["Cancel"].tap()
+        app.navigationBars["Starlink"].buttons.firstMatch.tap()
+        wait(app.buttons["Add download"])
+        sleep(1)
+
+        app.cells.containing(NSPredicate(format: "label CONTAINS '.iso' OR label CONTAINS '.zip'")).firstMatch.tap()
+        wait(app.navigationBars["Download"])
+        wait(app.staticTexts["Done around"])
+        sleep(6)
+        shot("forecast")
+        app.swipeUp()
+        sleep(1)
+        shot("forecast-2")
+    }
 }

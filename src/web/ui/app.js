@@ -10,6 +10,7 @@ import { DownloadsPage } from "./downloads.js";
 import { ActivityPage } from "./activity.js";
 import { SpeedPage } from "./speed.js";
 import { TorrentsPage, isDownloading } from "./torrents.js";
+import { StarlinkPage } from "./starlink.js";
 import { AddDialog, DropZone } from "./add.js";
 import { FoldersPage, AlertsPage, AccessPage, PairDialog } from "./settings.js";
 
@@ -21,6 +22,7 @@ const PAGES = [
   { path: "/routing", label: "Folders", icon: "folder", key: "5", page: FoldersPage },
   { path: "/webhooks", label: "Alerts", icon: "bell", key: "6", page: AlertsPage },
   { path: "/web-ui", label: "Access", icon: "shield", key: "7", page: AccessPage },
+  { path: "/starlink", label: "Starlink", icon: "dish", key: "8", page: StarlinkPage, shown: (state) => state.starlink.present },
 ];
 
 function Throughput() {
@@ -96,11 +98,12 @@ function Nav({ path }) {
   const downloads = state.current_downloads.length;
   const torrents = state.qbt_torrents.filter(isDownloading).length;
   return html`<nav class="nav" aria-label="Main">
-    ${PAGES.map((page) => html`<a href=${page.path} class=${path === page.path ? "active" : ""} aria-current=${path === page.path ? "page" : undefined}
+    ${PAGES.filter((page) => page.path === path || !page.shown || page.shown(state)).map((page) => html`<a href=${page.path} class=${path === page.path ? "active" : ""} aria-current=${path === page.path ? "page" : undefined}
       onClick=${(event) => { if (event.metaKey || event.ctrlKey || event.button) return; event.preventDefault(); navigate(page.path); }}>
       <${Icon} name=${page.icon} size=${14} /><span class="label">${page.label}</span>
       ${page.path === "/current" && downloads > 0 && html`<span class="count">${downloads}</span>`}
       ${page.path === "/torrents" && torrents > 0 && html`<span class="count">${torrents}</span>`}
+      ${page.path === "/starlink" && state.starlink.present && state.starlink.state !== "online" && html`<${LiveDot} tone=${["degraded", "booting", "searching"].includes(state.starlink.state) ? "warn" : "bad"} />`}
     </a>`)}
   </nav>`;
 }

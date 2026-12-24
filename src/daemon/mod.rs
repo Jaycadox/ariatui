@@ -33,6 +33,7 @@ use crate::{
     config::AppConfig,
     paths::AppPaths,
     qbt::{self, Qbt, model::TorrentAction},
+    starlink,
     state::Settings,
     web::{self, WebRuntime},
     webhook::Webhook,
@@ -56,6 +57,7 @@ pub struct DaemonHandle {
     network: Arc<Notify>,
     fleet: Fleet,
     qbt: Qbt,
+    starlink: starlink::Watcher,
 }
 
 impl DaemonHandle {
@@ -141,6 +143,31 @@ impl DaemonHandle {
                     name: format!("{name}.torrent"),
                     file: BASE64.encode(file),
                 })));
+            }
+            Request::StarlinkHistory { window } => {
+                let history = self.starlink.history(*window).await?;
+                return Ok(Some(Payload::StarlinkHistory(history)));
+            }
+            Request::StarlinkEvents => {
+                return self
+                    .starlink
+                    .events()
+                    .await
+                    .map(|e| Some(Payload::StarlinkEvents(e)));
+            }
+            Request::StarlinkNetwork => {
+                return self
+                    .starlink
+                    .network()
+                    .await
+                    .map(|n| Some(Payload::StarlinkNetwork(n)));
+            }
+            Request::StarlinkSky => {
+                return self
+                    .starlink
+                    .sky()
+                    .await
+                    .map(|sky| Some(Payload::StarlinkSky(sky)));
             }
             Request::TorrentPreferences => {
                 let groups = self.qbt.preferences().await?;
@@ -311,10 +338,12 @@ pub async fn run(app: AppContext) -> Result<()> {
     let listener = server::bind(&app.paths.socket_path)?;
 
     let qbt = Qbt::new(&app.paths.qbittorrent_file);
+    let starlink = starlink::Watcher::new(app.paths.starlink_file.clone());
     let (web_tx, web_rx) = watch::channel(WebRuntime::default());
-    let (engine, snapshots) = Engine::new(app.clone(), settings, web_rx, qbt.clone())
-        .await
-        .wrap_err("failed to start the download engine")?;
+    let (engine, snapshots) =
+        Engine::new(app.clone(), settings, web_rx, qbt.clone(), starlink.clone())
+            .await
+            .wrap_err("failed to start the download engine")?;
     let (commands, receiver) = mpsc::channel(64);
     let handle = DaemonHandle {
         prober: probe::Prober::new(Duration::from_secs(
@@ -325,9 +354,11 @@ pub async fn run(app: AppContext) -> Result<()> {
         network: Arc::default(),
         fleet: Fleet::new(),
         qbt: qbt.clone(),
+        starlink: starlink.clone(),
     };
     let engine_task = tokio::spawn(engine.run(receiver));
     let follow_task = tokio::spawn(fleet::follow(handle.clone()));
+    let starlink_task = tokio::spawn(starlink.run());
     let qbt_task = tokio::spawn(qbt.clone().run());
     info!("daemon listening on {}", app.paths.socket_path.display());
 
@@ -342,6 +373,7 @@ pub async fn run(app: AppContext) -> Result<()> {
 
     follow_task.abort();
     qbt_task.abort();
+    starlink_task.abort();
     if tokio::time::timeout(Duration::from_secs(3), qbt.release())
         .await
         .is_err()

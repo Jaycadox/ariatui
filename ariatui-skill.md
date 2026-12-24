@@ -48,6 +48,13 @@ ariatui download files --gid 2089b05ecca3d829 --json
 ariatui torrent show torrent:3 --json
 ```
 
+When something will be done:
+
+```bash
+ariatui download forecast --json                    # everything, with likely/early/late in seconds
+ariatui download forecast --gid 2089b05ecca3d829 --json   # one, step by step; a torrent is qbt:<hash>
+```
+
 ## Add downloads
 
 ```bash
@@ -189,6 +196,22 @@ ariatui torrent show torrent:3 --json
 ariatui torrent streaming show --json
 ariatui torrent streaming set start-first --json   # fetch pieces in order for playback
 ```
+
+## Starlink
+
+Read-only facts about the dish and router the daemon's machine is behind. Exit code 4 means there is none.
+
+```bash
+ariatui starlink status --json                      # online, speeds, ping, alerts, outages today
+ariatui starlink history --window 24h --json        # 15m, 3h, 24h, 7d, 30d
+ariatui starlink events --outages --limit 20 --json
+ariatui starlink devices --json
+ariatui starlink mesh --json
+ariatui starlink sky --json                         # obstructions and which way to turn the dish
+ariatui starlink set --alerts on                    # also --enabled, --dish, --router
+```
+
+`starlink status` always succeeds; look at `present`. Speeds are bits per second here, unlike everywhere else.
 
 ## Web UI and access
 

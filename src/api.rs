@@ -10,11 +10,13 @@ use std::{collections::BTreeMap, fmt};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
+    eta::{Forecast, Plan},
     qbt::model::{
         LabelChange, PreferenceGroup, QbtLogin, QbtSnapshot, Torrent, TorrentAction,
         TorrentDetails, TorrentMeta, TorrentOptions, TorrentsTo,
     },
     routing::RoutingRule,
+    starlink::model as star,
     state::{CancelBehavior, Limit, SpeedMode, TorrentStreamingMode},
     webhook::PingMode,
 };
@@ -82,6 +84,21 @@ pub enum Request {
     SyncSchedule(ScheduleSync),
     /// Stop following another machine's schedule, keeping it as it is now.
     StopScheduleSync,
+    /// How a download's future is expected to go, step by step.
+    Forecast {
+        gid: String,
+    },
+    /// The Starlink connection over a stretch of time.
+    StarlinkHistory {
+        #[serde(default)]
+        window: star::Window,
+    },
+    /// Outages and other things the dish and router noted.
+    StarlinkEvents,
+    /// The router, mesh nodes, and connected devices.
+    StarlinkNetwork,
+    /// What the dish has seen of the sky.
+    StarlinkSky,
     /// Connect to qBittorrent with a login, an address, or both.
     ConnectQbittorrent(QbtLogin),
     /// Forget qBittorrent's address and login, and look for it again.
@@ -131,6 +148,11 @@ impl Request {
                 | Self::Subscribe
                 | Self::ResolveUrl { .. }
                 | Self::FindMachines
+                | Self::Forecast { .. }
+                | Self::StarlinkHistory { .. }
+                | Self::StarlinkEvents
+                | Self::StarlinkNetwork
+                | Self::StarlinkSky
                 | Self::InspectTorrent { .. }
                 | Self::TorrentDetails { .. }
                 | Self::ExportTorrent { .. }
@@ -212,6 +234,8 @@ pub struct SettingsPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub qbittorrent: Option<QbtPatch>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub starlink: Option<StarlinkPatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub remembered_cancel_behavior: Option<CancelBehavior>,
 }
 
@@ -225,6 +249,20 @@ pub struct QbtPatch {
     pub torrents_to: Option<TorrentsTo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sync_speed: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StarlinkPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Where the dish and router are; empty for the usual addresses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dish: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub router: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alerts: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -293,6 +331,11 @@ pub enum Payload {
     Resolved(ResolvedUrl),
     Added(AddedDownload),
     Machines(Vec<Machine>),
+    Forecast(Plan),
+    StarlinkHistory(star::History),
+    StarlinkEvents(Vec<star::Event>),
+    StarlinkNetwork(star::Network),
+    StarlinkSky(star::SkyMap),
     TorrentMeta(TorrentMeta),
     TorrentDetails(TorrentDetails),
     TorrentPreferences(Vec<PreferenceGroup>),
@@ -553,6 +596,10 @@ pub struct Snapshot {
     pub history_downloads: Vec<DownloadItem>,
     /// Recent problems worth showing, newest last.
     pub warnings: Vec<String>,
+    /// When downloads and torrents will probably be done, by GID, and `all` for
+    /// the last of them.
+    pub forecasts: BTreeMap<String, Forecast>,
+    pub starlink: star::Starlink,
     pub qbittorrent: QbtSnapshot,
     /// Every torrent in qBittorrent, newest first.
     pub qbt_torrents: Vec<Torrent>,
@@ -574,6 +621,8 @@ impl Snapshot {
             current_downloads: Vec::new(),
             history_downloads: Vec::new(),
             warnings: self.warnings.clone(),
+            forecasts: self.forecasts.clone(),
+            starlink: self.starlink.clone(),
             qbittorrent: self.qbittorrent.clone(),
             qbt_torrents: Vec::new(),
         }

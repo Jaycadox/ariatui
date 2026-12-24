@@ -14,7 +14,7 @@ use crate::{
     persist,
     qbt::model::TorrentsTo,
     routing::{self, RoutingRule},
-    units, web,
+    starlink, units, web,
     webhook::{self, PingMode},
 };
 
@@ -200,6 +200,13 @@ pub struct Settings {
     pub qbittorrent_torrents_to: TorrentsTo,
     /// Let the limit and schedule cover qBittorrent too.
     pub qbittorrent_sync_speed: bool,
+    /// Look for a Starlink dish and follow it.
+    pub starlink_enabled: bool,
+    /// Where the dish and router are; empty for the usual addresses.
+    pub starlink_dish: String,
+    pub starlink_router: String,
+    /// Send alerts about outages.
+    pub starlink_alerts: bool,
     /// The machine whose schedule this one follows.
     pub schedule_source: Option<ScheduleSource>,
 }
@@ -230,6 +237,10 @@ impl Default for Settings {
             torrent_head_size_mib: 32,
             torrent_tail_size_mib: 4,
             schedule_source: None,
+            starlink_enabled: true,
+            starlink_dish: String::new(),
+            starlink_router: String::new(),
+            starlink_alerts: false,
             qbittorrent_enabled: true,
             qbittorrent_torrents_to: TorrentsTo::Automatic,
             qbittorrent_sync_speed: true,
@@ -286,6 +297,8 @@ impl Settings {
         if self.web_ui_port == 0 {
             bail!(ApiError::invalid("web UI port must be between 1 and 65535"));
         }
+        starlink::validate_address(&self.starlink_dish)?;
+        starlink::validate_address(&self.starlink_router)?;
         web::access::parse_networks(&self.web_ui_trusted_networks)?;
         web::access::validate_hosts(&self.web_ui_allowed_hosts)?;
         validate_torrent_size_mib(self.torrent_head_size_mib, "torrent head size")?;
@@ -389,6 +402,20 @@ impl Settings {
             }
             if let Some(sync) = qbt.sync_speed {
                 next.qbittorrent_sync_speed = sync;
+            }
+        }
+        if let Some(star) = patch.starlink {
+            if let Some(enabled) = star.enabled {
+                next.starlink_enabled = enabled;
+            }
+            if let Some(dish) = star.dish {
+                next.starlink_dish = starlink::validate_address(&dish)?;
+            }
+            if let Some(router) = star.router {
+                next.starlink_router = starlink::validate_address(&router)?;
+            }
+            if let Some(alerts) = star.alerts {
+                next.starlink_alerts = alerts;
             }
         }
         if let Some(behavior) = patch.remembered_cancel_behavior {

@@ -169,4 +169,22 @@ final class SharedTests: XCTestCase {
         for _ in 0..<50 where again.opened.isEmpty { try await Task.sleep(nanoseconds: 100_000_000) }
         XCTAssertFalse(again.canSend)
     }
+
+    func testStarlinkAndForecastsAreRead() throws {
+        let json = """
+        {"forecasts": {"all": {"likely": 60, "early": 50, "late": 90, "starts": null, "holds_back": "limit"}},
+         "starlink": {"present": true, "settings": {"enabled": true, "dish": "", "router": "", "alerts": false}, "reachable": true, "state": "online",
+          "summary": "Online", "download_bps": 82400000, "upload_bps": 9000, "latency_ms": null, "loss": 0.0, "power_watts": 40.5, "obstructed": 0.0019,
+          "obstructed_now": false, "obstruction_seconds": 1, "uptime_seconds": 2, "model": "Standard", "software": "1", "update": null,
+          "alignment": {"azimuth": 355, "elevation": 70, "desired_azimuth": 5, "desired_elevation": 61, "off_by": 12, "motorized": false, "tilt": 0, "uncertainty": 0},
+          "alerts": [], "restricted": null, "router": null, "outages": {"count": 0, "seconds": 0, "longest_seconds": 0}, "something_new": 1}}
+        """
+        let event = try JSONDecoder().decode(StateEvent.self, from: Data(json.utf8))
+        let star = try XCTUnwrap(event.starlink)
+        XCTAssertEqual(star.health, .fine)
+        XCTAssertEqual(star.alignment.advice, "For the best view, turn it 10° clockwise and tilt it 9° lower.")
+        XCTAssertEqual(Starlink.bits(star.download), "82.4 Mbps")
+        XCTAssertEqual(Starlink.bits(star.upload), "9 kbps")
+        XCTAssertEqual(event.forecasts?["all"]?.reason, "The speed limit sets the pace")
+    }
 }

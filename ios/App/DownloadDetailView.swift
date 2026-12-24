@@ -8,7 +8,6 @@ struct DownloadDetailView: View {
     @EnvironmentObject private var model: QueueModel
     @EnvironmentObject private var history: HistoryModel
     @EnvironmentObject private var config: ConfigModel
-    @State private var projection: ProjectionReply.Projection?
     @State private var cancelling: Download?
 
     private var live: Download? { model.items.first { $0.gid == gid } }
@@ -20,9 +19,7 @@ struct DownloadDetailView: View {
             if let item = item {
                 Section { summary(item) }
                 if let error = item.error { Section { Notice(text: error) } }
-                if live != nil, let projection = projection, projection.phases.count > 1 {
-                    ProjectionSection(projection: projection)
-                }
+                if live != nil { ForecastSection(gid: gid) }
                 facts(item)
                 if let torrent = config.torrents.downloads.first(where: { $0.gid == gid }) { files(torrent) }
             }
@@ -37,7 +34,6 @@ struct DownloadDetailView: View {
             if let item = live { Menu { DownloadActions(item: item) } label: { Image(systemName: "ellipsis.circle") } }
         }
         .cancelDialog($cancelling)
-        .task(id: live != nil) { await followProjection() }
     }
 
     private func summary(_ item: Download) -> some View {
@@ -110,57 +106,6 @@ struct DownloadDetailView: View {
             Text("\(torrent.files.count) files")
         } footer: {
             Text("\(torrent.livePeers) peers connected, \(torrent.seenPeers) seen\(torrent.sequential ? ". Downloading in order." : ".")")
-        }
-    }
-
-    private func followProjection() async {
-        guard live != nil else { return }
-        while !Task.isCancelled {
-            if session.link == .live, let reply = try? await session.api?.projection(gid: gid) {
-                projection = reply.projection
-            }
-            try? await Task.sleep(nanoseconds: 5_000_000_000)
-        }
-    }
-}
-
-/// How the schedule and the queue are expected to change this download's speed.
-private struct ProjectionSection: View {
-    let projection: ProjectionReply.Projection
-    @State private var opened = Date()
-
-    var body: some View {
-        Section {
-            ForEach(Array(projection.phases.prefix(6).enumerated()), id: \.offset) { index, phase in
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(index == 0 ? "Now" : clock(phase.start)).font(.subheadline.weight(.medium))
-                        Text(reason(phase)).font(.footnote).foregroundColor(.secondary).lineLimit(1)
-                    }
-                    Spacer()
-                    Text(Format.speed(Int64(phase.speed))).font(.subheadline).foregroundColor(.secondary)
-                }
-                .monospacedDigit()
-            }
-        } header: {
-            Text("What to expect")
-        } footer: {
-            Text("Should finish around \(clock(projection.eta)).")
-        }
-    }
-
-    private func clock(_ offset: Double) -> String {
-        let date = Date().addingTimeInterval(offset)
-        let style: Date.FormatStyle = Calendar.current.isDateInToday(date)
-            ? .dateTime.hour().minute() : .dateTime.weekday().hour().minute()
-        return date.formatted(style)
-    }
-
-    private func reason(_ phase: ProjectionReply.Phase) -> String {
-        switch phase.end {
-        case "done": return "Until it finishes"
-        case "peer": return "Until \(phase.finishedPeer ?? "another download") finishes"
-        default: return "Until the schedule changes"
         }
     }
 }

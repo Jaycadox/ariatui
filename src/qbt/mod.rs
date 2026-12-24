@@ -1315,6 +1315,12 @@ impl State {
             .unwrap_or_default()
             .into();
         status.queueing = link.flag("queueing");
+        status.download_slots = link
+            .preferences
+            .get("max_active_downloads")
+            .and_then(Value::as_u64)
+            .and_then(|slots| u32::try_from(slots).ok())
+            .filter(|_| status.queueing);
         status.categories = link
             .categories
             .iter()
