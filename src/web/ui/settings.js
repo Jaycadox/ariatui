@@ -233,6 +233,44 @@ export function AlertsPage() {
   </div>`;
 }
 
+/* ---------------- pairing ---------------- */
+const VIA_HINTS = {
+  lan: "Works while the phone is on this network. The connection isn't encrypted.",
+  tailscale: "Works anywhere the phone has Tailscale on. Tailscale encrypts it.",
+  https: "Like the Tailscale address, with a certificate on top.",
+};
+
+/** A QR code that adds this machine to the phone app, one per way to connect. */
+export function PairDialog({ open, onClose }) {
+  const { web_ui } = useStore(appState);
+  const [picked, setPicked] = useState(null);
+  const [busy, run] = useAction();
+  // Settings and addresses decide the codes; recent visitors don't.
+  const { recent_clients: _, ...relevant } = web_ui;
+  const { data } = usePreview("pairing", { key: JSON.stringify(relevant) }, { delay: 0, enabled: open });
+  const routes = data?.routes || [];
+  const route = routes.find((entry) => entry.via === picked) || routes.find((entry) => entry.link) || routes[0];
+  const applyFix = () => run("fix", async () => {
+    setPicked(route.via);
+    await request(route.fix.request.method, route.fix.request.params);
+  });
+  return html`<${Dialog} open=${open} onClose=${onClose} title="Pair a phone" desc="Scan with the phone's camera or the AriaTUI app.">
+    ${!route ? html`<${StatusLine} loading>Looking up addresses…</${StatusLine}>` : html`<div class="pair">
+      <${Segmented} label="How the phone connects" value=${route.via} onChange=${setPicked}
+        options=${routes.map((entry) => ({ value: entry.via, label: entry.label }))} />
+      ${route.qr
+        ? html`<svg class="pair-qr" viewBox=${`-3 -3 ${route.qr.size + 6} ${route.qr.size + 6}`} shape-rendering="crispEdges" role="img"
+            aria-label=${`Pairing code for ${route.url}`}><path d=${route.qr.path} /></svg>
+          <div class="dest"><span class="mono truncate">${route.url}</span>
+            <${Button} size="xs" variant="ghost" icon="copy" aria-label="Copy pairing link" data-tip="Copy pairing link"
+              onClick=${() => copyText(route.link, "Pairing link copied")} /></div>
+          <span class="muted" style="font-size:12px">${VIA_HINTS[route.via]}</span>`
+        : html`<div class="pair-problem"><${Icon} name="alert" size=${18} /><span>${route.problem}</span>
+          ${route.fix && html`<${Button} size="sm" variant="primary" loading=${busy === "fix"} onClick=${applyFix}>${route.fix.label}</${Button}>`}</div>`}
+    </div>`}
+  </${Dialog}>`;
+}
+
 /* ---------------- access ---------------- */
 const LOOPBACK = /^(127\.|::1$|localhost$)/i;
 const KIND = {
@@ -285,6 +323,7 @@ export function AccessPage() {
   const [access, setAccess] = useDraft(accessServer);
   const [busy, run] = useAction();
   const [confirmOff, setConfirmOff] = useState(false);
+  const [pairing, setPairing] = useState(false);
 
   const accessValue = {
     allow_tailnet: access.allow_tailnet,
@@ -355,7 +394,8 @@ export function AccessPage() {
         </${Card}>
 
         <${Card}>
-          <${CardHead} title="Who can connect" desc="Everyone else gets a “not allowed” page"><${SaveState} status=${accessStatus} /></${CardHead}>
+          <${CardHead} title="Who can connect" desc="Everyone else gets a “not allowed” page"><${SaveState} status=${accessStatus} />
+            <${Button} size="sm" variant="outline" icon="phone" onClick=${() => setPairing(true)}>Pair a phone</${Button}></${CardHead}>
           <${AccessRow} icon="monitor" title="This machine" desc="Browsers and tools on this computer"><${Badge}>always</${Badge}></${AccessRow}>
           <${AccessRow} icon="network" title="Devices on your tailnet"
             desc=${tailscale.running ? `Tailscale ${tailscale.state.toLowerCase()}${tailscale.dns_name ? ` · ${tailscale.dns_name}` : ""}` : `Tailscale not available here${tailscale.state ? ` (${tailscale.state})` : ""}`}>
@@ -388,6 +428,7 @@ export function AccessPage() {
       </div>
       <${RecentDevices} clients=${web.recent_clients} viewer=${state.client} />
     </div>
+    <${PairDialog} open=${pairing} onClose=${() => setPairing(false)} />
     <${Dialog} open=${confirmOff} onClose=${() => setConfirmOff(false)} title="Turn off the web UI?" desc="This page stops working right away. Re-enable it from the TUI or with “ariatui web enable”."
       footer=${html`<${Button} variant="ghost" onClick=${() => setConfirmOff(false)}>Cancel</${Button}>
         <${Button} variant="destructive" onClick=${() => { setConfirmOff(false); saveListener(); }}>Turn off</${Button}>`} />`;

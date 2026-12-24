@@ -257,6 +257,7 @@ impl App {
                 1 => self.open_form(FormKind::UsualSpeed),
                 _ => self.open_form(FormKind::Range),
             },
+            KeyCode::Char('y') => self.open_schedule_sync(),
             KeyCode::Char('r') => self.open_form(FormKind::Range),
             KeyCode::Char('d' | 'u') => {
                 let patch = match selected {
@@ -389,6 +390,7 @@ impl App {
                     done,
                 );
             }
+            KeyCode::Char('p') => self.open(Modal::pair(web)),
             KeyCode::Enter | KeyCode::Char('e') => self.open_form(FormKind::Listener),
             KeyCode::Char('a') => self.open_form(FormKind::TrustedNetwork),
             KeyCode::Char('A') => self.open_form(FormKind::AllowedHost),

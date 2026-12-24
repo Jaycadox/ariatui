@@ -4,14 +4,19 @@ use crossterm::event::{KeyCode, KeyEvent};
 
 use super::{
     app::App,
-    forms::{Form, FormEvent, Submit},
+    forms::{Form, FormEvent, FormKind, Submit},
     input::TextInput,
     keys::Tab,
+    plan,
 };
 use crate::{
-    api::{AddDownload, DownloadItem, Request, ResolvedUrl, SettingsPatch},
+    api::{
+        AddDownload, DownloadItem, Machine, PairVia, Request, ResolvedUrl, ScheduleSync,
+        SettingsPatch, SyncDirection, WebUiSnapshot,
+    },
     links,
     state::CancelBehavior,
+    web::pairing,
 };
 
 #[derive(Debug)]
@@ -42,6 +47,9 @@ pub enum Modal {
     Cancel(CancelChoice),
     Confirm(Confirm),
     Search(Search),
+    /// A QR code for the phone app, for the chosen way to connect.
+    Pair(PairVia),
+    Sync(SyncChoice),
     Help,
 }
 
@@ -75,6 +83,14 @@ pub struct CancelChoice {
     pub delete_files: bool,
     pub remember: bool,
     pub remembered: CancelBehavior,
+}
+
+/// Which machine to share the schedule with, and which way.
+#[derive(Debug, Default)]
+pub struct SyncChoice {
+    pub machines: Vec<Machine>,
+    pub selected: usize,
+    pub push: bool,
 }
 
 #[derive(Debug)]
@@ -112,6 +128,13 @@ impl Modal {
         })
     }
 
+    pub fn pair(web: &WebUiSnapshot) -> Self {
+        let ready = pairing::routes(web)
+            .into_iter()
+            .find(|route| route.link.is_some());
+        Self::Pair(ready.map_or(PairVia::Lan, |route| route.via))
+    }
+
     pub fn search(tab: Tab, current: &str) -> Self {
         Self::Search(Search {
             tab,
@@ -133,6 +156,8 @@ enum Outcome {
         first: Option<Request>,
     },
     Resolve(AddDownload),
+    /// Send and keep the dialog open.
+    Request(Request),
     /// Close the dialog and report the result in the status line.
     Background {
         request: Request,
@@ -208,6 +233,19 @@ impl App {
                 },
                 _ => Outcome::Stay,
             },
+            Modal::Pair(via) => pair_key(via, key, &snapshot.web_ui),
+            Modal::Sync(choice) => match key.code {
+                KeyCode::Char('a') => {
+                    let kind = FormKind::SyncAddress { push: choice.push };
+                    let form = Form::new(kind, snapshot, plan::Range::WHOLE_DAY);
+                    Outcome::Replace(Modal::Form(form))
+                }
+                KeyCode::Char('x') if snapshot.scheduler.source.is_some() => Outcome::Background {
+                    request: Request::StopScheduleSync,
+                    done: "The schedule is this machine's own again".into(),
+                },
+                _ => sync_key(choice, key),
+            },
             Modal::Help => match key.code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | '?') => Outcome::Close,
                 _ => Outcome::Stay,
@@ -254,6 +292,7 @@ impl App {
                 }
                 self.send_for_modal(id, request);
             }
+            Outcome::Request(request) => self.send(request, None),
             Outcome::Resolve(add) => self.resolve_for_modal(id, add),
             Outcome::Background { request, done } => {
                 self.modal = None;
@@ -315,6 +354,63 @@ fn name_choice_key(choice: &mut NameChoice, key: KeyEvent, error: &mut Option<St
             }
             Outcome::Stay
         }
+    }
+}
+
+fn pair_key(via: &mut PairVia, key: KeyEvent, web: &WebUiSnapshot) -> Outcome {
+    let step = match key.code {
+        KeyCode::Right | KeyCode::Tab | KeyCode::Char('l') => 1,
+        KeyCode::Left | KeyCode::BackTab | KeyCode::Char('h') => PairVia::ALL.len() - 1,
+        KeyCode::Char('f') => {
+            return match pairing::route(web, *via).fix {
+                Some(fix) => Outcome::Request(fix.request),
+                None => Outcome::Stay,
+            };
+        }
+        KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => return Outcome::Close,
+        _ => return Outcome::Stay,
+    };
+    let index = PairVia::ALL
+        .iter()
+        .position(|each| each == via)
+        .unwrap_or(0);
+    *via = PairVia::ALL[(index + step) % PairVia::ALL.len()];
+    Outcome::Stay
+}
+
+fn sync_key(choice: &mut SyncChoice, key: KeyEvent) -> Outcome {
+    let count = choice.machines.len().max(1);
+    let keep = match key.code {
+        KeyCode::Enter => true,
+        KeyCode::Char('c') => false,
+        KeyCode::Down | KeyCode::Char('j') => {
+            choice.selected = (choice.selected + 1) % count;
+            return Outcome::Stay;
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            choice.selected = (choice.selected + count - 1) % count;
+            return Outcome::Stay;
+        }
+        KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::Char('h' | 'l') => {
+            choice.push = !choice.push;
+            return Outcome::Stay;
+        }
+        KeyCode::Esc | KeyCode::Char('q') => return Outcome::Close,
+        _ => return Outcome::Stay,
+    };
+    match choice.machines.get(choice.selected) {
+        Some(machine) => Outcome::Send {
+            request: Request::SyncSchedule(ScheduleSync {
+                machine: machine.url.clone(),
+                direction: match choice.push {
+                    true => SyncDirection::Push,
+                    false => SyncDirection::Pull,
+                },
+                keep,
+            }),
+            first: None,
+        },
+        None => Outcome::Stay,
     }
 }
 

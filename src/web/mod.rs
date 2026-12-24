@@ -2,7 +2,9 @@
 
 pub mod access;
 mod app;
+pub mod pairing;
 mod qbt;
+mod stream;
 mod tailscale;
 
 use std::{
@@ -18,7 +20,7 @@ use tokio::{net::TcpListener, sync::oneshot, sync::watch, task::JoinHandle};
 use tracing::{info, warn};
 
 use crate::{
-    api::{ApiError, TailscaleStatus, WebClient, WebUiStatus},
+    api::{ApiError, LanAddress, TailscaleStatus, WebClient, WebUiStatus},
     daemon::DaemonHandle,
 };
 
@@ -29,6 +31,7 @@ pub struct WebRuntime {
     pub url: String,
     pub last_error: Option<String>,
     pub tailscale: TailscaleStatus,
+    pub lan: Option<LanAddress>,
     pub recent_clients: Vec<WebClient>,
 }
 
@@ -96,7 +99,7 @@ pub async fn supervise(handle: DaemonHandle, runtime: watch::Sender<WebRuntime>)
     let mut server: Option<Server> = None;
     let mut failed: Option<Listen> = None;
     let mut retry = tokio::time::interval(Duration::from_secs(5));
-    let mut tailscale_poll = tokio::time::interval(Duration::from_secs(30));
+    let mut network_poll = tokio::time::interval(Duration::from_secs(30));
     let mut polled_for: Option<Option<Listen>> = None;
 
     loop {
@@ -160,15 +163,20 @@ pub async fn supervise(handle: DaemonHandle, runtime: watch::Sender<WebRuntime>)
         // The tailnet URL depends on the listener, so refresh it right away
         // when the listener changes rather than on the next poll.
         if polled_for != Some(desired) {
-            tailscale_poll.reset_immediately();
+            network_poll.reset_immediately();
         }
         tokio::select! {
             changed = snapshots.changed() => if changed.is_err() { return Ok(()) },
             _ = retry.tick(), if failed.is_some() => failed = None,
-            _ = tailscale_poll.tick() => {
+            _ = handle.network_changed() => network_poll.reset_immediately(),
+            _ = network_poll.tick() => {
                 polled_for = Some(desired);
                 let status = tailscale_status(desired).await;
-                update(&runtime, |r| r.tailscale = status);
+                let lan = pairing::lan_address();
+                update(&runtime, |r| {
+                    r.tailscale = status;
+                    r.lan = lan;
+                });
             }
         }
     }
@@ -210,6 +218,15 @@ fn router(gate: access::Gate, state: WebState) -> Router {
         .layer(middleware::from_fn_with_state(gate, access::guard))
 }
 
+pub use tailscale::peers as tailnet_peers;
+
+/// Have Tailscale offer the web UI over HTTPS to the tailnet.
+pub async fn serve_https(port: u16) -> Result<(), ApiError> {
+    tailscale::serve_https(port)
+        .await
+        .map_err(|error| ApiError::unavailable(format!("{error:#}")))
+}
+
 async fn tailscale_status(listen: Option<Listen>) -> TailscaleStatus {
     match tailscale::self_status().await {
         Ok(status) => {
@@ -222,12 +239,20 @@ async fn tailscale_status(listen: Option<Listen>) -> TailscaleStatus {
                 (true, Some(listen), Some(name)) => Some(format!("http://{name}:{}", listen.port)),
                 _ => None,
             };
+            let https_url = match (running, listen) {
+                (true, Some(listen)) => tailscale::serve_config()
+                    .await
+                    .ok()
+                    .and_then(|config| config.https_url(listen.port)),
+                _ => None,
+            };
             TailscaleStatus {
                 running,
                 state: status.backend_state,
                 dns_name: status.dns_name,
                 ips: status.ips.iter().map(IpAddr::to_string).collect(),
                 url,
+                https_url,
             }
         }
         Err(error) => TailscaleStatus {

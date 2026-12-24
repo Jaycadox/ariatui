@@ -378,6 +378,14 @@ mark.hl { background: var(--foreground); color: var(--background); border-radius
 .access-row { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-bottom: 1px solid var(--border); }
 .access-row:last-child { border-bottom: 0; }
 .access-row.you { background: #08140e; box-shadow: inset 2px 0 0 var(--success); }
+.machines { border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.sync-banner { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-bottom: 1px solid var(--border); background: var(--info-muted); }
+.sync-banner.bad { background: var(--warning-muted); }
+.locked { opacity: .55; }
+.pair { display: flex; flex-direction: column; align-items: center; gap: 12px; text-align: center; }
+.pair .dest { max-width: 100%; }
+.pair-qr { width: min(264px, 100%); border-radius: 10px; background: #fff; fill: #000; }
+.pair-problem { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; min-height: 200px; max-width: 340px; color: var(--muted-foreground); }
 .access-icon { display: grid; place-items: center; flex: none; width: 28px; height: 28px; border: 1px solid var(--border); border-radius: var(--radius-sm); color: var(--muted-foreground); }
 .advanced summary { cursor: pointer; width: max-content; color: var(--muted-foreground); font-size: 12px; }
 .advanced summary:hover { color: var(--foreground); }

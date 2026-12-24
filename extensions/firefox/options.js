@@ -3,9 +3,9 @@ import { render } from "./vendor/preact.js";
 import { useEffect, useState } from "./vendor/hooks.js";
 import {
   DEFAULT_BASE_URL, checkRemote, deleteRemote, describeClient, getPrefs, getRemotes, normalizeBaseUrl, normalizeBatch,
-  requestHostAccess, saveRemote, setPrefs,
+  request, requestHostAccess, saveRemote, scheduleSync, setPrefs, settle,
 } from "./lib/common.js";
-import { Brand, Connect, Icon, LiveDot, STATUS_TEXT, STATUS_TONE, html } from "./ui/kit.js";
+import { Brand, Connect, Icon, LiveDot, STATUS_TEXT, STATUS_TONE, Spinner, html } from "./ui/kit.js";
 
 function RemoteForm({ initial, onDone }) {
   const [label, setLabel] = useState(initial?.label ?? "");
@@ -64,6 +64,55 @@ function RemoteForm({ initial, onDone }) {
   </form>`;
 }
 
+/** Copies a remote's schedule from or to another machine, or keeps them in sync. */
+function SchedulePanel({ remote }) {
+  const [info, setInfo] = useState(null);
+  const [direction, setDirection] = useState("pull");
+  const [busy, setBusy] = useState(null);
+  const [note, setNote] = useState(null);
+
+  const load = async () => setInfo(await settle(scheduleSync(remote)));
+  useEffect(() => void load(), [remote.base_url]);
+
+  const act = async (key, method, params, done) => {
+    setBusy(key);
+    setNote(null);
+    const result = await settle(request(remote, method, params));
+    setNote(result.error ? { error: true, text: result.error.message } : { text: done });
+    if (!result.error) await load();
+    setBusy(null);
+  };
+  const pull = direction === "pull";
+  const sync = (machine, keep) => act(`${machine.device_id}-${keep}`, "sync_schedule", { machine: machine.url, direction, keep },
+    pull ? (keep ? `${remote.label} now follows ${machine.name}.` : `Copied the schedule from ${machine.name}.`)
+      : (keep ? `${machine.name} now follows ${remote.label}.` : `Copied the schedule to ${machine.name}.`));
+
+  if (!info) return html`<span class="row muted"><${Spinner} /> Looking for ${remote.label}'s other machines…</span>`;
+  if (info.error) return html`<span class="error-text">${/404/.test(info.error.message) ? `${remote.label} runs an older AriaTUI. Update it to sync schedules.` : info.error.message}</span>`;
+  const { follows, machines } = info.data;
+  const source = follows && (machines.find((machine) => machine.device_id === follows)?.name || "another machine");
+  return html`<div class="col" style="gap:10px">
+    ${source && html`<div class="row"><${Icon} name="sync" /><span class="grow">Its schedule is in sync with <strong>${source}</strong>.</span>
+      <button class="btn btn-secondary btn-sm" disabled=${!!busy}
+        onClick=${() => act("stop", "stop_schedule_sync", undefined, "The schedule is its own again.")}>Stop syncing</button></div>`}
+    <div class="row">
+      <button class=${`btn btn-sm ${pull ? "btn-secondary" : "btn-ghost"}`} aria-pressed=${pull} onClick=${() => setDirection("pull")}>Take from</button>
+      <button class=${`btn btn-sm ${pull ? "btn-ghost" : "btn-secondary"}`} aria-pressed=${!pull} onClick=${() => setDirection("push")}>Send to</button>
+      <span class="muted small">${pull ? `Replaces ${remote.label}'s schedule.` : "Replaces the other machine's schedule."}</span>
+    </div>
+    ${machines.length === 0 && html`<span class="muted">No other AriaTUI machines found on its tailnet.</span>`}
+    ${machines.map((machine) => html`<div class="row" key=${machine.device_id}>
+      <strong class="truncate">${machine.name}</strong>
+      ${machine.follows_this && html`<span class="badge">follows ${remote.label}</span>`}
+      <span class="grow"></span>
+      <button class="btn btn-ghost btn-sm" disabled=${!!busy} onClick=${() => sync(machine, false)}>Copy once</button>
+      <button class="btn btn-primary btn-sm" disabled=${!!busy} onClick=${() => sync(machine, true)}>
+        ${busy === `${machine.device_id}-true` ? html`<${Spinner} />` : html`<${Icon} name="sync" />`} Keep in sync</button>
+    </div>`)}
+    ${note && html`<span class=${note.error ? "error-text" : "muted"}>${note.text}</span>`}
+  </div>`;
+}
+
 function RemoteRow({ remote, status = { kind: "checking" }, isDefault, expanded, setExpanded, refresh, makeDefault }) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   useEffect(() => {
@@ -89,6 +138,8 @@ function RemoteRow({ remote, status = { kind: "checking" }, isDefault, expanded,
       <div class="actions">
         ${needsHelp && expanded !== "connect" &&
           html`<button class="btn btn-secondary btn-sm" onClick=${() => setExpanded("connect")}>Connect</button>`}
+        ${kind === "ok" && html`<button class="btn btn-ghost btn-sm" aria-expanded=${expanded === "schedule"}
+          onClick=${() => setExpanded(expanded === "schedule" ? null : "schedule")}><${Icon} name="sync" /> Schedule</button>`}
         ${!isDefault && html`<button class="btn btn-ghost btn-sm" onClick=${makeDefault} title="Use for the toolbar button and quick send">Make default</button>`}
         <button class="btn btn-ghost btn-icon btn-sm" title="Open web UI" aria-label="Open web UI"
           onClick=${() => browser.tabs.create({ url: `${remote.base_url}/current` })}><${Icon} name="external" /></button>
@@ -105,6 +156,7 @@ function RemoteRow({ remote, status = { kind: "checking" }, isDefault, expanded,
     </div>
     ${expanded === "edit" && html`<div class="remote-extra"><${RemoteForm} initial=${remote}
       onDone=${() => { setExpanded(null); refresh(); }} /></div>`}
+    ${expanded === "schedule" && kind === "ok" && html`<div class="remote-extra"><${SchedulePanel} remote=${remote} /></div>`}
     ${expanded === "connect" && needsHelp && html`<div class="remote-extra"><${Connect} compact remote=${remote} kind=${kind}
       message=${status.message} onResolved=${() => { setExpanded(null); refresh(); }} /></div>`}`;
 }

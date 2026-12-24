@@ -13,9 +13,9 @@ use serde_json::{Value, json};
 
 use crate::{
     api::{
-        AddDownload, ApiError, BatchTarget, DownloadItem, DownloadStatus, Payload, Request,
-        RoutingPatch, SettingsPatch, Snapshot, TorrentStreamingPatch, WebUiPatch, WebhookPatch,
-        WeekdaySchedule,
+        AddDownload, ApiError, BatchTarget, DownloadItem, DownloadStatus, Machine, PairVia,
+        Payload, Request, RoutingPatch, ScheduleSync, SettingsPatch, Snapshot, SyncDirection,
+        TorrentStreamingPatch, WebUiPatch, WebUiSnapshot, WebhookPatch, WeekdaySchedule,
     },
     cli::*,
     client::DaemonClient,
@@ -23,6 +23,7 @@ use crate::{
     routing::{self, RoutingRule},
     state::{Limit, SpeedMode, TorrentStreamingMode},
     units,
+    web::pairing,
     webhook::PingMode,
 };
 
@@ -714,6 +715,7 @@ async fn schedule(ctl: &Ctl, command: ScheduleCommands) -> Result<()> {
                     "limits_bps": limits,
                     "per_day": scheduler.per_day,
                     "weekly_limits_bps": scheduler.weekly_limits_bps,
+                    "source": scheduler.source,
                 }),
                 || {
                     let plan = if scheduler.per_day {
@@ -721,12 +723,16 @@ async fn schedule(ctl: &Ctl, command: ScheduleCommands) -> Result<()> {
                     } else {
                         "every day"
                     };
+                    let source = scheduler.source.as_ref().map_or_else(String::new, |s| {
+                        let problem = s.error.as_ref().map(|e| format!(" ({e})"));
+                        format!(" · in sync with {}{}", s.name, problem.unwrap_or_default())
+                    });
                     let hours = limits
                         .iter()
                         .enumerate()
                         .map(|(hour, limit)| format!("{hour:02}:00  {}", limit_text(*limit)))
                         .collect::<Vec<_>>();
-                    format!("Plan: {plan}\n{}", hours.join("\n"))
+                    format!("Plan: {plan}{source}\n{}", hours.join("\n"))
                 },
             )
         }
@@ -778,6 +784,60 @@ async fn schedule(ctl: &Ctl, command: ScheduleCommands) -> Result<()> {
                 "Every day now follows the same plan."
             };
             ctl.settings(patch, message).await
+        }
+        ScheduleCommands::Machines => {
+            let reply = ctl.send(Request::FindMachines).await?;
+            let Some(Payload::Machines(machines)) = reply.payload else {
+                bail!(ApiError::unavailable("the daemon sent no list of machines"));
+            };
+            ctl.emit("schedule.machines", json!(machines), || {
+                if machines.is_empty() {
+                    return "No other AriaTUI machines found on your tailnet.".into();
+                }
+                let source = scheduler.source.as_ref().map(|s| s.device_id.as_str());
+                let line = |machine: &Machine| {
+                    let note = if source == Some(&machine.device_id) {
+                        "  (this machine follows it)"
+                    } else if machine.follows_this {
+                        "  (follows this machine)"
+                    } else {
+                        ""
+                    };
+                    format!("{}{note}", machine.name)
+                };
+                machines.iter().map(line).collect::<Vec<_>>().join("\n")
+            })
+        }
+        ScheduleCommands::Pull { machine, keep } => {
+            let message = match keep {
+                true => format!("This machine now follows {machine}'s schedule."),
+                false => format!("Copied the schedule from {machine}."),
+            };
+            let sync = ScheduleSync {
+                machine,
+                direction: SyncDirection::Pull,
+                keep,
+            };
+            ctl.apply(Request::SyncSchedule(sync), &message).await
+        }
+        ScheduleCommands::Push { machine, keep } => {
+            let message = match keep {
+                true => format!("{machine} now follows this machine's schedule."),
+                false => format!("Copied the schedule to {machine}."),
+            };
+            let sync = ScheduleSync {
+                machine,
+                direction: SyncDirection::Push,
+                keep,
+            };
+            ctl.apply(Request::SyncSchedule(sync), &message).await
+        }
+        ScheduleCommands::Unsync => {
+            ctl.apply(
+                Request::StopScheduleSync,
+                "The schedule is this machine's own again.",
+            )
+            .await
         }
         ScheduleCommands::Copy { from, to } => {
             let mut week = (0..7)
@@ -959,7 +1019,68 @@ async fn torrent(ctl: &Ctl, command: TorrentCommands) -> Result<()> {
     }
 }
 
+/// Print a pairing QR code, first making the changes it needs if asked to.
+async fn pair(ctl: &Ctl, via: Option<PairVia>, fix: bool) -> Result<()> {
+    let pick = |web: &WebUiSnapshot| match via {
+        Some(via) => pairing::route(web, via),
+        None => {
+            let mut routes = pairing::routes(web);
+            let ready = routes.iter().position(|route| route.link.is_some());
+            routes.swap_remove(ready.unwrap_or(0))
+        }
+    };
+    let mut route = pick(&ctl.snapshot().await?.web_ui);
+    let mut changes = Vec::new();
+    while let Some(needed) = route.fix.clone().filter(|_| fix) {
+        // Each fix clears its own problem, so meeting one again means the
+        // daemon hasn't caught up with the change yet.
+        if !changes.contains(&needed.label) {
+            ctl.send(needed.request).await?;
+            changes.push(needed.label.clone());
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            route = pick(&ctl.snapshot().await?.web_ui);
+            if route.fix.as_ref().map(|fix| &fix.label) != Some(&needed.label) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                bail!(ApiError::unavailable(format!(
+                    "'{}' did not take effect",
+                    needed.label
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    let Some(link) = route.link.clone() else {
+        let problem = route.problem.unwrap_or_default();
+        let hint = route
+            .fix
+            .map(|fix| format!(" Run again with --fix to: {}.", fix.label.to_lowercase()))
+            .unwrap_or_default();
+        bail!(ApiError::unavailable(format!("{problem}{hint}")));
+    };
+    let modules = pairing::qr(&link)?;
+    let data = json!({ "via": route.via, "url": route.url, "link": link, "changes": changes });
+    ctl.emit("web.pair", data, || {
+        let rows = pairing::qr_text(&modules)
+            .into_iter()
+            .map(|row| format!("\x1b[30;107m{row}\x1b[0m"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "{rows}\n\nScan this with your phone's camera or the AriaTUI app.\n{}: {}",
+            route.via.label(),
+            route.url.as_deref().unwrap_or_default()
+        )
+    })
+}
+
 async fn web(ctl: &Ctl, command: WebCommands) -> Result<()> {
+    if let WebCommands::Pair { via, fix } = command {
+        return pair(ctl, via, fix).await;
+    }
     let web = ctl.snapshot().await?.web_ui;
     let edit_list = |list: &[String], value: String, add: bool| {
         let mut list = list.to_vec();
@@ -1010,6 +1131,7 @@ async fn web(ctl: &Ctl, command: WebCommands) -> Result<()> {
                 lines.join("\n")
             });
         }
+        WebCommands::Pair { .. } => unreachable!("handled above"),
         WebCommands::Enable => (
             WebUiPatch {
                 enabled: Some(true),

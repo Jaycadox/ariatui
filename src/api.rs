@@ -70,6 +70,14 @@ pub enum Request {
     PurgeHistory,
     UpdateSettings(SettingsPatch),
     TestWebhook,
+    /// Have Tailscale serve the web UI over HTTPS on the tailnet.
+    EnableHttps,
+    /// Look for your other AriaTUI machines on the tailnet.
+    FindMachines,
+    /// Copy the schedule from or to another machine, or keep the two in sync.
+    SyncSchedule(ScheduleSync),
+    /// Stop following another machine's schedule, keeping it as it is now.
+    StopScheduleSync,
 }
 
 impl Request {
@@ -77,7 +85,11 @@ impl Request {
     pub fn is_mutation(&self) -> bool {
         !matches!(
             self,
-            Self::Ping | Self::GetSnapshot | Self::Subscribe | Self::ResolveUrl { .. }
+            Self::Ping
+                | Self::GetSnapshot
+                | Self::Subscribe
+                | Self::ResolveUrl { .. }
+                | Self::FindMachines
         )
     }
 }
@@ -97,6 +109,25 @@ pub struct AddDownload {
     /// Retrying with the same key returns the original download instead of
     /// adding a duplicate.
     pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduleSync {
+    /// A machine's name, or its web UI's address.
+    pub machine: String,
+    pub direction: SyncDirection,
+    /// Keep following the schedule's owner instead of copying once.
+    #[serde(default)]
+    pub keep: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncDirection {
+    /// This machine takes the other one's schedule.
+    Pull,
+    /// The other machine takes this one's.
+    Push,
 }
 
 /// A partial settings update. Absent fields are left unchanged.
@@ -199,6 +230,73 @@ where
 pub enum Payload {
     Resolved(ResolvedUrl),
     Added(AddedDownload),
+    Machines(Vec<Machine>),
+}
+
+/// Another machine running AriaTUI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Machine {
+    pub name: String,
+    pub url: String,
+    pub device_id: String,
+    /// It keeps its schedule in sync with this machine's.
+    pub follows_this: bool,
+}
+
+/// A machine's schedule, as `GET /api/schedule` offers it to others.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedSchedule {
+    pub device_id: String,
+    pub host_name: String,
+    pub per_day: bool,
+    pub daily: Vec<Limit>,
+    pub weekly: Vec<Vec<Limit>>,
+    /// The `device_id` of the machine it follows, if any.
+    #[serde(default)]
+    pub follows: Option<String>,
+}
+
+impl SharedSchedule {
+    pub fn of(snapshot: &Snapshot) -> Self {
+        let scheduler = &snapshot.scheduler;
+        let limits = |day: &Vec<Option<u64>>| day.iter().copied().map(Limit::from_bps).collect();
+        Self {
+            device_id: snapshot.web_ui.device_id.clone(),
+            host_name: snapshot.web_ui.host_name.clone(),
+            per_day: scheduler.per_day,
+            daily: limits(&scheduler.daily_limits_bps),
+            weekly: scheduler.weekly_limits_bps.iter().map(limits).collect(),
+            follows: scheduler.source.as_ref().map(|s| s.device_id.clone()),
+        }
+    }
+
+    pub fn matches(&self, scheduler: &SchedulerSnapshot) -> bool {
+        let same = |limits: &[Limit], bps: &[Option<u64>]| {
+            limits
+                .iter()
+                .map(|limit| limit.bps())
+                .eq(bps.iter().copied())
+        };
+        self.per_day == scheduler.per_day
+            && same(&self.daily, &scheduler.daily_limits_bps)
+            && self.weekly.len() == scheduler.weekly_limits_bps.len()
+            && self
+                .weekly
+                .iter()
+                .zip(&scheduler.weekly_limits_bps)
+                .all(|(day, bps)| same(day, bps))
+    }
+}
+
+/// The machine whose schedule this one follows.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleSource {
+    pub name: String,
+    pub url: String,
+    pub device_id: String,
+    /// Why the last sync failed. The last known schedule stays in use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -385,6 +483,24 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Everything but the download lists, which can be long.
+    pub fn without_downloads(&self) -> Self {
+        Self {
+            daemon: self.daemon.clone(),
+            aria2: self.aria2.clone(),
+            scheduler: self.scheduler.clone(),
+            torrents: self.torrents.clone(),
+            routing: self.routing.clone(),
+            webhooks: self.webhooks.clone(),
+            web_ui: self.web_ui.clone(),
+            global: self.global.clone(),
+            queue: self.queue.clone(),
+            current_downloads: Vec::new(),
+            history_downloads: Vec::new(),
+            warnings: self.warnings.clone(),
+        }
+    }
+
     pub fn find(&self, gid: &str) -> Option<&DownloadItem> {
         self.current_downloads
             .iter()
@@ -446,6 +562,9 @@ pub struct SchedulerSnapshot {
     pub daily_limits_bps: Vec<Option<u64>>,
     /// The stored per-day plan, Monday first.
     pub weekly_limits_bps: Vec<Vec<Option<u64>>>,
+    /// Set while the schedule follows another machine's. It can't be edited
+    /// here then.
+    pub source: Option<ScheduleSource>,
 }
 
 impl SchedulerSnapshot {
@@ -550,6 +669,11 @@ pub struct WebUiSnapshot {
     /// Extra `Host` names accepted (for reverse proxies or custom DNS).
     pub allowed_hosts: Vec<String>,
     pub tailscale: TailscaleStatus,
+    /// This machine's address on the local network.
+    pub lan: Option<LanAddress>,
+    pub host_name: String,
+    /// A stable identifier paired phones recognise this machine by.
+    pub device_id: String,
     /// Devices that used the web UI recently, newest first.
     pub recent_clients: Vec<WebClient>,
 }
@@ -567,6 +691,39 @@ pub struct TailscaleStatus {
     pub ips: Vec<String>,
     /// Where tailnet devices can reach the web UI.
     pub url: Option<String>,
+    /// Where `tailscale serve` offers the web UI over HTTPS, if it does.
+    pub https_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanAddress {
+    pub ip: String,
+    /// The network it is part of, as CIDR.
+    pub network: String,
+}
+
+/// How a paired phone reaches this machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum PairVia {
+    /// The local network.
+    Lan,
+    /// This machine's Tailscale address.
+    Tailscale,
+    /// Tailscale HTTPS, through `tailscale serve`.
+    Https,
+}
+
+impl PairVia {
+    pub const ALL: [Self; 3] = [Self::Lan, Self::Tailscale, Self::Https];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lan => "LAN",
+            Self::Tailscale => "Tailscale IP",
+            Self::Https => "Tailscale HTTPS",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

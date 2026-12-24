@@ -1,10 +1,12 @@
 // Speed: mode, manual/usual limits, and the weekly schedule painter + profile chart.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
-  html, Icon, appState, updateSettings, useStore, useAction, useAutosave, useDraft, toast, toastError,
+  html, Icon, appState, request, updateSettings, useStore, useAction, useAutosave, useDraft, toast, toastError,
   formatCap, formatSpeed, formatLimit, shortLimit, parseLimit, DAYS, DAYS_LONG, hh, plural,
 } from "./lib.js";
-import { Button, Card, CardHead, Popover, MenuItem, Segmented, SaveState, SpeedInput, SpeedStatus, Kbd } from "./components.js";
+import {
+  Badge, Button, Card, CardHead, Dialog, Popover, MenuItem, Segmented, SaveState, SpeedInput, SpeedStatus, StatusLine, Kbd,
+} from "./components.js";
 
 /* ---------- color: one blue ramp, dark = slow cap, light = fast cap ---------- */
 // Sequential steps 600 → 100 of the blue ramp; the darkest step still clears 2:1 on black.
@@ -154,6 +156,67 @@ function useSchedulePlan() {
   return { plan, commit, status, undo: () => step(-1), redo: () => step(1), canUndo: undo.past.length > 0, canRedo: undo.future.length > 0 };
 }
 
+/** Copy the schedule from or to another machine, or keep them in sync. */
+function SyncDialog({ open, onClose }) {
+  const { scheduler, web_ui } = useStore(appState);
+  const [direction, setDirection] = useState("pull");
+  const [machines, setMachines] = useState(null);
+  const [address, setAddress] = useState("");
+  const [busy, run] = useAction();
+  useEffect(() => {
+    if (!open) return;
+    setMachines(null);
+    request("find_machines").then((payload) => setMachines(payload.data), (error) => {
+      setMachines([]);
+      toastError(error);
+    });
+  }, [open]);
+  const pull = direction === "pull";
+  const here = web_ui.host_name || "this machine";
+  const sync = (machine, name, keep) => run(`${machine}-${keep}`, async () => {
+    await request("sync_schedule", { machine, direction, keep });
+    toast(pull
+      ? keep ? `Following ${name}’s schedule` : `Copied the schedule from ${name}`
+      : keep ? `${name} now follows ${here}` : `Copied the schedule to ${name}`);
+    onClose();
+  });
+  const actions = (machine, name) => html`
+    <${Button} size="sm" variant="ghost" loading=${busy === `${machine}-false`} disabled=${!!busy} onClick=${() => sync(machine, name, false)}>Copy once</${Button}>
+    <${Button} size="sm" variant="primary" icon="sync" loading=${busy === `${machine}-true`} disabled=${!!busy} onClick=${() => sync(machine, name, true)}>Keep in sync</${Button}>`;
+  return html`<${Dialog} open=${open} onClose=${onClose} title="Sync schedule"
+    desc=${pull ? `Replaces the schedule on ${here}. Keeping in sync also locks it here.` : "Replaces the other machine’s schedule. Keeping in sync also locks it there."}>
+    <${Segmented} label="Direction" value=${direction} onChange=${setDirection}
+      options=${[{ value: "pull", label: "Take from", icon: "down" }, { value: "push", label: "Send to", icon: "up" }]} />
+    ${!machines ? html`<${StatusLine} loading>Looking for your machines on the tailnet…</${StatusLine}>`
+      : machines.length === 0 ? html`<${StatusLine}>No other machines found on your tailnet. Enter one below.</${StatusLine}>`
+      : html`<div class="machines">${machines.map((machine) => html`<div class="access-row" key=${machine.device_id}>
+          <span class="access-icon"><${Icon} name="monitor" size=${15} /></span>
+          <div class="grow row"><strong class="truncate">${machine.name}</strong>
+            ${scheduler.source?.device_id === machine.device_id && html`<${Badge} variant="ok">followed here</${Badge}>`}
+            ${machine.follows_this && html`<${Badge} variant="info">follows ${here}</${Badge}>`}</div>
+          ${actions(machine.url, machine.name)}
+        </div>`)}</div>`}
+    <div class="row"><input class="input grow" placeholder="Another machine’s name or address" value=${address} spellcheck="false"
+        aria-label="Another machine" onInput=${(event) => setAddress(event.target.value)} />
+      ${address.trim() && actions(address.trim(), address.trim())}</div>
+  </${Dialog}>`;
+}
+
+/** Shown over a schedule that belongs to another machine. */
+function SyncBanner({ source }) {
+  const [busy, run] = useAction();
+  return html`<div class=${`sync-banner ${source.error ? "bad" : ""}`}>
+    <${Icon} name=${source.error ? "alert" : "sync"} size=${14} />
+    <span class="grow">${source.error
+      ? html`Can’t sync with <strong>${source.name}</strong>: ${source.error}. The last schedule stays in use.`
+      : html`In sync with <strong>${source.name}</strong>. Edit it there, and it updates here.`}</span>
+    <${Button} size="sm" variant="outline" loading=${busy === "stop"} onClick=${() => run("stop", async () => {
+      await request("stop_schedule_sync");
+      toast("The schedule is this machine’s own again");
+    })}>Stop syncing</${Button}>
+  </div>`;
+}
+
 function ScheduleEditor() {
   const state = useStore(appState);
   const scheduler = state.scheduler;
@@ -165,6 +228,8 @@ function ScheduleEditor() {
   const [hover, setHover] = useState(null);
   const [focusRow, setFocusRow] = useState(null);
   const [copy, setCopy] = useState(null);
+  const [syncing, setSyncing] = useState(false);
+  const source = scheduler.source;
   const lastCell = useRef(null);
   const gridRef = useRef();
 
@@ -241,7 +306,7 @@ function ScheduleEditor() {
 
   useEffect(() => {
     const onKey = (event) => {
-      if (event.target.closest?.("input, textarea")) return;
+      if (source || event.target.closest?.("input, textarea")) return;
       const mod = event.metaKey || event.ctrlKey;
       if (mod && event.key.toLowerCase() === "z") {
         event.preventDefault();
@@ -294,14 +359,18 @@ function ScheduleEditor() {
   return html`<${Card}>
     <${CardHead} title="Weekly schedule" desc=${plan.per_day ? "Each weekday follows its own plan" : "The same plan applies to every day"}>
       ${scheduler.mode !== "scheduled" && html`<span class="badge warn" data-tip="Switch to Schedule mode to apply it">paused — manual mode</span>`}
-      <${SaveState} status=${status} idle="Changes apply instantly" />
+      ${!source && html`<${SaveState} status=${status} idle="Changes apply instantly" />`}
+      <${Button} size="sm" variant="outline" icon="sync" onClick=${() => setSyncing(true)}>Sync…</${Button}>
     </${CardHead}>
+    ${source && html`<${SyncBanner} source=${source} />`}
+    <${SyncDialog} open=${syncing} onClose=${() => setSyncing(false)} />
 
     <div style="padding:10px 12px 0">
       <${ProfileChart} values=${shownRow(chartRow)} usual=${usual} title=${label(chartRow)}
         now=${chartRow === todayRow ? clock.hour + clock.minute / 60 : null} live=${!!paint || !!copy} />
     </div>
 
+    <div class=${source ? "locked" : ""} inert=${!!source}>
     <div class="sched-toolbar">
       <${Segmented} size="sm" label="Plan type" value=${plan.per_day ? "week" : "day"} onChange=${(value) => setPerDay(value === "week")}
         options=${[{ value: "day", label: "Every day", icon: "clock" }, { value: "week", label: "Per day", icon: "calendar" }]} />
@@ -369,6 +438,7 @@ function ScheduleEditor() {
         <span><${Kbd}>Ctrl</${Kbd}><${Kbd}>Z</${Kbd}>undo</span>
         ${!plan.per_day && html`<span>Need weekends to differ? Switch to <a href="#" onClick=${(event) => { event.preventDefault(); setPerDay(true); }}>Per day</a></span>`}
       </div>
+    </div>
     </div>
     ${hover && !copy && html`<div class="cell-tip" style=${`left:${hover.x}px;top:${hover.y}px`}>
       ${label(hover.row)} ${hh(hover.hour)}–${hh(hover.hour + 1)} · ${formatCap(hoverValue)}

@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use crate::api::PairVia;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "ariatui",
@@ -324,6 +326,24 @@ pub enum ScheduleCommands {
     },
     /// Use a separate plan per weekday (on) or one plan for every day (off).
     PerDay { state: OnOffArg },
+    /// List your other AriaTUI machines on the tailnet.
+    Machines,
+    /// Take the schedule from another machine (a name or address).
+    Pull {
+        machine: String,
+        /// Keep following it, instead of copying once.
+        #[arg(long)]
+        keep: bool,
+    },
+    /// Give this machine's schedule to another one (a name or address).
+    Push {
+        machine: String,
+        /// Make it keep following this machine, instead of copying once.
+        #[arg(long)]
+        keep: bool,
+    },
+    /// Stop following another machine's schedule.
+    Unsync,
     /// Copy one weekday's plan onto others.
     Copy {
         #[arg(long)]
@@ -435,6 +455,15 @@ pub enum WebCommands {
     Status,
     Enable,
     Disable,
+    /// Show a QR code that adds this machine to the AriaTUI phone app.
+    Pair {
+        /// How the phone will connect. Default: the first way that works.
+        #[arg(long, value_enum)]
+        via: Option<PairVia>,
+        /// Change whatever settings that way of connecting needs.
+        #[arg(long)]
+        fix: bool,
+    },
     Configure {
         #[arg(long)]
         bind: Option<String>,

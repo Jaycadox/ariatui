@@ -5,7 +5,7 @@ use std::{collections::HashMap, convert::Infallible, sync::LazyLock};
 
 use axum::{
     Extension, Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{StatusCode, header},
     response::{
         Html, IntoResponse, Redirect, Response,
@@ -18,9 +18,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{WebState, access, local_url, validate_bind_address};
+use super::{
+    WebState, access, local_url, pairing,
+    stream::{DeltaStream, Message},
+    validate_bind_address,
+};
 use crate::{
-    api::{ApiError, DownloadStatus, ErrorCode, Request, Snapshot, WebClient},
+    api::{ApiError, DownloadStatus, ErrorCode, Request, SharedSchedule, Snapshot, WebClient},
     eta::{ProjectionPhaseEnd, project_scheduled_eta},
     links, routing,
     routing::RoutingRule,
@@ -89,6 +93,7 @@ pub fn routes() -> Router<WebState> {
         .route("/assets/{version}/{*path}", get(asset))
         .route("/api/whoami", get(whoami))
         .route("/api/state", get(state))
+        .route("/api/schedule", get(schedule))
         .route("/api/events", get(events))
         .route("/api/request", post(request))
         .route("/api/preview", post(preview))
@@ -129,10 +134,10 @@ async fn whoami(Extension(client): Extension<WebClient>) -> Json<WebClient> {
     Json(client)
 }
 
-/// The snapshot plus what the browser cannot work out itself.
-fn state_json(snapshot: &Snapshot, client: &WebClient) -> Value {
+/// Seconds left per gid, following the schedule and the queue.
+pub(super) fn eta_seconds(snapshot: &Snapshot) -> HashMap<&str, u64> {
     let now = Local::now();
-    let eta = snapshot
+    snapshot
         .current_downloads
         .iter()
         .filter(|item| item.total_bytes > 0)
@@ -142,20 +147,30 @@ fn state_json(snapshot: &Snapshot, client: &WebClient) -> Value {
                 .or(item.eta_seconds)
                 .map(|eta| (item.gid.as_str(), eta))
         })
-        .collect::<HashMap<_, _>>();
-    let mut value = serde_json::to_value(snapshot).expect("snapshots always serialize");
-    let object = value.as_object_mut().expect("snapshots are objects");
-    object.insert("eta".into(), json!(eta));
-    object.insert(
-        "clock".into(),
-        json!({
-            "weekday": now.weekday().num_days_from_monday(),
-            "hour": now.hour(),
-            "minute": now.minute(),
-        }),
-    );
-    object.insert("client".into(), json!(client));
+        .collect()
+}
+
+/// Add what the client cannot work out itself to a serialized snapshot.
+pub(super) fn describe(value: &mut Value, eta: HashMap<&str, u64>, client: &WebClient) {
+    let now = Local::now();
+    value["eta"] = json!(eta);
+    value["clock"] = json!({
+        "weekday": now.weekday().num_days_from_monday(),
+        "hour": now.hour(),
+        "minute": now.minute(),
+    });
+    value["client"] = json!(client);
+}
+
+fn state_json(snapshot: &Snapshot, client: &WebClient) -> Value {
+    let mut value = json!(snapshot);
+    describe(&mut value, eta_seconds(snapshot), client);
     value
+}
+
+/// This machine's schedule, for others to copy or follow.
+async fn schedule(State(web): State<WebState>) -> Json<SharedSchedule> {
+    Json(SharedSchedule::of(&web.handle.snapshot()))
 }
 
 async fn state(
@@ -165,8 +180,48 @@ async fn state(
     Json(state_json(&web.handle.snapshot(), &client))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct EventsQuery {
+    /// Send changes rather than the whole state each time; see [`stream`].
+    #[serde(default)]
+    delta: bool,
+    /// The `history_id` the client still holds.
+    history: Option<String>,
+}
+
+fn delta_events(web: WebState, client: WebClient, known_history: Option<String>) -> Response {
+    let start = (
+        web.handle.subscribe(),
+        DeltaStream::new(client, known_history),
+    );
+    let stream = futures::stream::unfold(start, |(mut snapshots, mut deltas)| async move {
+        loop {
+            if deltas.is_started() {
+                snapshots.changed().await.ok()?;
+            }
+            let snapshot = snapshots.borrow_and_update().clone();
+            let event = match deltas.next(&snapshot) {
+                Some(Message::Full(body)) => Event::default().data(body),
+                Some(Message::Delta(body)) => Event::default().event("delta").data(body),
+                None => continue,
+            };
+            return Some((Ok::<_, Infallible>(event), (snapshots, deltas)));
+        }
+    });
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
 /// Server-sent events carrying the full state whenever it changes.
-async fn events(State(web): State<WebState>, Extension(client): Extension<WebClient>) -> Response {
+async fn events(
+    State(web): State<WebState>,
+    Query(query): Query<EventsQuery>,
+    Extension(client): Extension<WebClient>,
+) -> Response {
+    if query.delta {
+        return delta_events(web, client, query.history);
+    }
     let snapshots = web.handle.subscribe();
     let stream = futures::stream::unfold((snapshots, true), move |(mut snapshots, first)| {
         let client = client.clone();
@@ -197,8 +252,16 @@ fn error_response(error: ApiError) -> Response {
     (status, Json(json!({ "ok": false, "error": error }))).into_response()
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct RequestQuery {
+    /// Leave the state out of the reply, for clients following the stream.
+    #[serde(default)]
+    brief: bool,
+}
+
 async fn request(
     State(web): State<WebState>,
+    Query(query): Query<RequestQuery>,
     Extension(client): Extension<WebClient>,
     Json(request): Json<Request>,
 ) -> Response {
@@ -206,12 +269,13 @@ async fn request(
         return error_response(ApiError::invalid("use GET /api/events to follow changes"));
     }
     match web.handle.request(request).await {
-        Ok(payload) => Json(json!({
-            "ok": true,
-            "payload": payload,
-            "state": state_json(&web.handle.snapshot(), &client),
-        }))
-        .into_response(),
+        Ok(payload) => {
+            let mut reply = json!({ "ok": true, "payload": payload });
+            if !query.brief {
+                reply["state"] = state_json(&web.handle.snapshot(), &client);
+            }
+            Json(reply).into_response()
+        }
         Err(error) => error_response(error),
     }
 }
@@ -240,6 +304,8 @@ enum Preview {
         #[serde(default)]
         directory: Option<String>,
     },
+    /// The routes a phone can be paired over, with their QR codes.
+    Pairing,
     /// Folders worth offering when choosing where a download goes.
     Directories,
     Webhook {
@@ -287,6 +353,7 @@ async fn preview(State(web): State<WebState>, Json(preview): Json<Preview>) -> J
             destination_preview(&snapshot, &name, directory.as_deref())
         }
         Preview::Directories => directories_preview(&snapshot),
+        Preview::Pairing => pairing_preview(&snapshot),
         Preview::Webhook {
             discord_webhook_url,
             ping_mode,
@@ -403,6 +470,26 @@ fn destination_preview(snapshot: &Snapshot, name: &str, directory: Option<&str>)
         "error": error,
         "name_error": name_error,
     })
+}
+
+fn pairing_preview(snapshot: &Snapshot) -> Value {
+    let routes = pairing::routes(&snapshot.web_ui)
+        .into_iter()
+        .map(|route| {
+            let modules = route
+                .link
+                .as_deref()
+                .and_then(|link| pairing::qr(link).ok());
+            let mut value = json!(route);
+            value["label"] = json!(route.via.label());
+            value["qr"] = json!(modules.map(|modules| json!({
+                "size": modules.len(),
+                "path": pairing::qr_svg_path(&modules),
+            })));
+            value
+        })
+        .collect::<Vec<_>>();
+    json!({ "routes": routes })
 }
 
 fn directories_preview(snapshot: &Snapshot) -> Value {

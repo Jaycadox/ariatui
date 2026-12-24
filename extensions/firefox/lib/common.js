@@ -185,8 +185,14 @@ export const preview = (remote, type, fields = {}) => api(remote, "/api/preview"
 
 /** A daemon request; resolves to its payload. */
 export async function request(remote, method, params) {
-  const reply = await api(remote, "/api/request", params === undefined ? { method } : { method, params });
+  const reply = await api(remote, "/api/request?brief=true", params === undefined ? { method } : { method, params });
   return reply.payload;
+}
+
+/** Whose schedule a remote follows (a device id), and the machines it can sync with. */
+export async function scheduleSync(remote) {
+  const [own, machines] = await Promise.all([api(remote, "/api/schedule"), request(remote, "find_machines")]);
+  return { name: own.host_name, follows: own.follows || null, machines: machines.data };
 }
 
 /** `{ data }` or `{ error: { kind, message } }`, so results can cross messaging and be awaited twice. */

@@ -136,6 +136,10 @@ ariatui schedule clear --json
 ariatui schedule per-day on --json
 ariatui schedule set-range --day mon --from 9 --to 17 --limit 1M --json
 ariatui schedule copy --from mon --to tue,wed,thu,fri --json
+ariatui schedule machines --json                      # your other AriaTUI machines
+ariatui schedule pull desktop --keep --json           # follow desktop's schedule; without --keep, copy once
+ariatui schedule push laptop --json                   # send this schedule there; --keep makes it follow
+ariatui schedule unsync --json                        # stop following
 ```
 
 ## Folder rules
@@ -172,6 +176,7 @@ ariatui web tailnet off --json
 ariatui web trust 192.168.1.0/24 --json
 ariatui web untrust 192.168.1.0/24 --json
 ariatui web allow-host downloads.example.com --json   # for a reverse proxy
+ariatui web pair --via tailscale --json               # link for the phone app; also lan, https; --fix changes what it needs
 ariatui web disallow-host downloads.example.com --json
 ariatui web disable --json
 ```
@@ -187,7 +192,7 @@ ariatui webhook disable --json
 
 ## Raw API
 
-`ariatui api` sends one daemon request and `ariatui batch` sends a JSON array of them. Requests look like `{"method": "...", "params": {...}}`; methods include `get_snapshot`, `resolve_url`, `add_download`, `pause`, `resume`, `cancel`, `remove_history`, `move_download`, `set_batch`, `hold_batch`, `start_batch`, `pause_all`, `resume_all`, `purge_history`, `update_settings`, and `test_webhook`. The web UI accepts the same JSON at `POST /api/request`.
+`ariatui api` sends one daemon request and `ariatui batch` sends a JSON array of them. Requests look like `{"method": "...", "params": {...}}`; methods include `get_snapshot`, `resolve_url`, `add_download`, `pause`, `resume`, `cancel`, `remove_history`, `move_download`, `set_batch`, `hold_batch`, `start_batch`, `pause_all`, `resume_all`, `purge_history`, `update_settings`, `test_webhook`, `enable_https`, `find_machines`, `sync_schedule`, and `stop_schedule_sync`. The web UI accepts the same JSON at `POST /api/request`.
 
 ```bash
 ariatui api '{"method":"get_snapshot"}' --json

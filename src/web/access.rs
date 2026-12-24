@@ -9,6 +9,9 @@
 //!   device and user);
 //! - an address in one of the user's trusted networks.
 //!
+//! `tailscale serve` proxies tailnet HTTPS from loopback, so requests it
+//! forwards are judged by the device behind them, not as this machine.
+//!
 //! Trusting addresses means a malicious web page open in a trusted browser
 //! is the remaining threat, so the gate also refuses DNS-rebound `Host`
 //! names and cross-site requests that change anything.
@@ -204,7 +207,7 @@ async fn classify(ip: IpAddr, policy: &Policy, whois: &WhoisCache) -> Result<Web
     if ip.is_loopback() {
         return Ok(client(ClientKind::Local, None));
     }
-    let on_tailnet = TAILNET_V4.contains(&ip) || TAILNET_V6.contains(&ip);
+    let on_tailnet = is_tailnet(ip);
     let mut reason = format!("{ip} is not on your tailnet or a trusted network");
     if on_tailnet && policy.allow_tailnet {
         // Fail closed: an address in the tailnet range that tailscaled cannot
@@ -270,7 +273,11 @@ pub async fn guard(
 ) -> Response {
     let policy = Policy::from(&gate.handle.snapshot().web_ui);
     let api = request.uri().path().starts_with("/api/");
-    let ip = peer.ip().to_canonical();
+    let peer = peer.ip().to_canonical();
+    let ip = match served_client(peer, request.headers()) {
+        Ok(served) => served.unwrap_or(peer),
+        Err(reason) => return deny(api, reason),
+    };
     let client = match classify(ip, &policy, &gate.whois).await {
         Ok(client) => client,
         Err(reason) => return deny(api, &reason),
@@ -294,6 +301,35 @@ pub async fn guard(
     gate.remember(&client);
     request.extensions_mut().insert(client);
     next.run(request).await
+}
+
+/// The device behind a request that `tailscale serve` forwarded. Only loopback
+/// connections are believed: anything else could have made the headers up.
+fn served_client(peer: IpAddr, headers: &HeaderMap) -> Result<Option<IpAddr>, &'static str> {
+    if !peer.is_loopback() {
+        return Ok(None);
+    }
+    if headers.contains_key("tailscale-funnel-request") {
+        return Err("AriaTUI can't be used through Tailscale Funnel, which is open to everyone");
+    }
+    let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let Some(client) = text("x-forwarded-for")
+        .and_then(|chain| chain.rsplit(',').next())
+        .and_then(|ip| ip.trim().parse::<IpAddr>().ok())
+        .map(|ip| ip.to_canonical())
+    else {
+        return Ok(None);
+    };
+    // Other reverse proxies forward addresses too, and keep being let in as
+    // this machine: deciding who may use them is their job.
+    let served = is_tailnet(client)
+        || headers.contains_key("tailscale-user-login")
+        || text("host").is_some_and(|host| strip_port(host).ends_with(".ts.net"));
+    Ok(served.then_some(client))
+}
+
+fn is_tailnet(ip: IpAddr) -> bool {
+    TAILNET_V4.contains(&ip) || TAILNET_V6.contains(&ip)
 }
 
 fn is_safe(method: &Method) -> bool {
@@ -426,6 +462,43 @@ mod tests {
         for refused in ["evil.com", "127.0.0.1.evil.com:39123", "example.com"] {
             assert!(!policy.host_allowed(refused), "{refused}");
         }
+    }
+
+    #[test]
+    fn tailscale_serve_does_not_count_as_this_machine() {
+        let headers = |pairs: &[(&'static str, &str)]| {
+            let mut map = HeaderMap::new();
+            for (name, value) in pairs {
+                map.insert(*name, value.parse().unwrap());
+            }
+            map
+        };
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let phone: IpAddr = "100.64.0.7".parse().unwrap();
+        let forwarded = headers(&[("x-forwarded-for", "100.64.0.7"), ("host", "localhost")]);
+        assert_eq!(served_client(loopback, &forwarded), Ok(Some(phone)));
+        // Someone else can't borrow an address by sending the header.
+        assert_eq!(
+            served_client("192.168.1.9".parse().unwrap(), &forwarded),
+            Ok(None)
+        );
+        let named = headers(&[
+            ("x-forwarded-for", "203.0.113.5"),
+            ("host", "box.t.ts.net:39124"),
+        ]);
+        assert!(served_client(loopback, &named).unwrap().is_some());
+        let funnel = headers(&[
+            ("x-forwarded-for", "203.0.113.5"),
+            ("tailscale-funnel-request", "?1"),
+        ]);
+        assert!(served_client(loopback, &funnel).is_err());
+        // Local tools, and reverse proxies the user runs themselves.
+        assert_eq!(served_client(loopback, &headers(&[])), Ok(None));
+        let nginx = headers(&[
+            ("x-forwarded-for", "203.0.113.5"),
+            ("host", "dl.example.com"),
+        ]);
+        assert_eq!(served_client(loopback, &nginx), Ok(None));
     }
 
     #[test]

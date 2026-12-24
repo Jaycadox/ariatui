@@ -1,0 +1,448 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 77;
+	objects = {
+		A17A00000000000000000002 /* Embed Share */ = {
+			isa = PBXBuildFile;
+			fileRef = A17A00000000000000000001;
+			settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); };
+		};
+		A17A00000000000000000005 /* Share proxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A17A00000000000000000003;
+			proxyType = 1;
+			remoteGlobalIDString = A17A00000000000000000004;
+			remoteInfo = Share;
+		};
+		A17A00000000000000000006 /* Share dependency */ = {
+			isa = PBXTargetDependency;
+			target = A17A00000000000000000004;
+			targetProxy = A17A00000000000000000005;
+		};
+		A17A00000000000000000007 /* Embed Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (A17A00000000000000000002, );
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A17A00000000000000000008 /* AriaTUI.app */ = {
+			isa = PBXFileReference;
+			explicitFileType = "wrapper.application";
+			includeInIndex = 0;
+			path = AriaTUI.app;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		A17A00000000000000000001 /* Share.appex */ = {
+			isa = PBXFileReference;
+			explicitFileType = "wrapper.app-extension";
+			includeInIndex = 0;
+			path = Share.appex;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		A17A00000000000000000009 /* Tests.xctest */ = {
+			isa = PBXFileReference;
+			explicitFileType = "wrapper.cfbundle";
+			includeInIndex = 0;
+			path = Tests.xctest;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		A17A0000000000000000000A /* App folder */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (A17A0000000000000000000F, );
+			path = App;
+			sourceTree = "<group>";
+		};
+		A17A0000000000000000000B /* Shared folder */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		A17A0000000000000000000C /* Share folder */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Share;
+			sourceTree = "<group>";
+		};
+		A17A0000000000000000000D /* Tests folder */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Tests;
+			sourceTree = "<group>";
+		};
+		A17A0000000000000000000F /* App in Tests */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (EventStream.swift, );
+			target = A17A0000000000000000000E;
+		};
+		A17A00000000000000000013 /* Config folder */ = {
+			isa = PBXGroup;
+			children = (A17A00000000000000000010, A17A00000000000000000011, A17A00000000000000000012, );
+			path = Config;
+			sourceTree = "<group>";
+		};
+		A17A00000000000000000010 /* App-Info.plist */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.plist.xml;
+			path = "App-Info.plist";
+			sourceTree = "<group>";
+		};
+		A17A00000000000000000011 /* Share-Info.plist */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.plist.xml;
+			path = "Share-Info.plist";
+			sourceTree = "<group>";
+		};
+		A17A00000000000000000012 /* AriaTUI.entitlements */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.plist.entitlements;
+			path = "AriaTUI.entitlements";
+			sourceTree = "<group>";
+		};
+		A17A00000000000000000014 /* Products */ = {
+			isa = PBXGroup;
+			children = (A17A00000000000000000008, A17A00000000000000000001, A17A00000000000000000009, A17B00000000000000000003, );
+			name = Products;
+			sourceTree = "<group>";
+		};
+		A17A00000000000000000015 /* Root */ = {
+			isa = PBXGroup;
+			children = (A17A0000000000000000000A, A17A0000000000000000000B, A17A0000000000000000000C, A17A0000000000000000000D, A17B00000000000000000004, A17A00000000000000000013, A17A00000000000000000014, );
+			sourceTree = "<group>";
+		};
+		A17A00000000000000000016 /* AriaTUI Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A17A00000000000000000017 /* AriaTUI Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A17A00000000000000000018 /* AriaTUI Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A17A0000000000000000001A /* AriaTUI target */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A17A00000000000000000019;
+			buildPhases = (A17A00000000000000000016, A17A00000000000000000017, A17A00000000000000000018, A17A00000000000000000007, );
+			buildRules = ();
+			dependencies = (A17A00000000000000000006, );
+			fileSystemSynchronizedGroups = (A17A0000000000000000000A, A17A0000000000000000000B, );
+			name = AriaTUI;
+			productName = AriaTUI;
+			productReference = A17A00000000000000000008;
+			productType = "com.apple.product-type.application";
+		};
+		A17A0000000000000000001B /* Share Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A17A0000000000000000001C /* Share Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A17A0000000000000000001D /* Share Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A17A00000000000000000004 /* Share target */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A17A0000000000000000001E;
+			buildPhases = (A17A0000000000000000001B, A17A0000000000000000001C, A17A0000000000000000001D, );
+			buildRules = ();
+			dependencies = ();
+			fileSystemSynchronizedGroups = (A17A0000000000000000000C, A17A0000000000000000000B, );
+			name = Share;
+			productName = Share;
+			productReference = A17A00000000000000000001;
+			productType = "com.apple.product-type.app-extension";
+		};
+		A17A0000000000000000001F /* Tests Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A17A00000000000000000020 /* Tests Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A17A00000000000000000021 /* Tests Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A17A0000000000000000000E /* Tests target */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A17A00000000000000000022;
+			buildPhases = (A17A0000000000000000001F, A17A00000000000000000020, A17A00000000000000000021, );
+			buildRules = ();
+			dependencies = ();
+			fileSystemSynchronizedGroups = (A17A0000000000000000000D, A17A0000000000000000000B, );
+			name = Tests;
+			productName = Tests;
+			productReference = A17A00000000000000000009;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		A17A00000000000000000003 /* Project */ = {
+			isa = PBXProject;
+			attributes = {BuildIndependentTargetsInParallel = 1; LastSwiftUpdateCheck = 2630; LastUpgradeCheck = 2630; };
+			buildConfigurationList = A17A00000000000000000023;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (en, Base, );
+			mainGroup = A17A00000000000000000015;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = A17A00000000000000000014;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (A17A0000000000000000001A, A17A00000000000000000004, A17A0000000000000000000E, A17B00000000000000000009, );
+		};
+		A17A00000000000000000024 /* Project Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.2;
+				MARKETING_VERSION = 1.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		A17A00000000000000000025 /* Project Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = NO;
+				ASSETCATALOG_COMPILER_OPTIMIZATION = space;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEAD_CODE_STRIPPING = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = "";
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.2;
+				LLVM_LTO = YES_THIN;
+				MARKETING_VERSION = 1.0;
+				SDKROOT = iphoneos;
+				STRIP_INSTALLED_PRODUCT = YES;
+				STRIP_STYLE = all;
+				STRIP_SWIFT_SYMBOLS = YES;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-Osize";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		A17A00000000000000000023 /* Project configs */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (A17A00000000000000000024, A17A00000000000000000025, );
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A17A00000000000000000026 /* AriaTUI Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Config/AriaTUI.entitlements;
+				INFOPLIST_FILE = "Config/App-Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = "@executable_path/Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = dev.jayphen.ariatui;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+		A17A00000000000000000027 /* AriaTUI Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Config/AriaTUI.entitlements;
+				INFOPLIST_FILE = "Config/App-Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = "@executable_path/Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = dev.jayphen.ariatui;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Release;
+		};
+		A17A00000000000000000019 /* AriaTUI configs */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (A17A00000000000000000026, A17A00000000000000000027, );
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A17A00000000000000000028 /* Share Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Config/AriaTUI.entitlements;
+				INFOPLIST_FILE = "Config/Share-Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = "@executable_path/Frameworks @executable_path/../../Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = dev.jayphen.ariatui.share;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+			};
+			name = Debug;
+		};
+		A17A00000000000000000029 /* Share Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Config/AriaTUI.entitlements;
+				INFOPLIST_FILE = "Config/Share-Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = "@executable_path/Frameworks @executable_path/../../Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = dev.jayphen.ariatui.share;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+			};
+			name = Release;
+		};
+		A17A0000000000000000001E /* Share configs */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (A17A00000000000000000028, A17A00000000000000000029, );
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A17A0000000000000000002A /* Tests Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_BUNDLE_IDENTIFIER = dev.jayphen.ariatui.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+		A17A0000000000000000002B /* Tests Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_BUNDLE_IDENTIFIER = dev.jayphen.ariatui.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Release;
+		};
+		A17A00000000000000000022 /* Tests configs */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (A17A0000000000000000002A, A17A0000000000000000002B, );
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A17B00000000000000000001 /* UITests proxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A17A00000000000000000003;
+			proxyType = 1;
+			remoteGlobalIDString = A17A0000000000000000001A;
+			remoteInfo = AriaTUI;
+		};
+		A17B00000000000000000002 /* UITests dependency */ = {
+			isa = PBXTargetDependency;
+			target = A17A0000000000000000001A;
+			targetProxy = A17B00000000000000000001;
+		};
+		A17B00000000000000000003 /* UITests.xctest */ = {
+			isa = PBXFileReference;
+			explicitFileType = "wrapper.cfbundle";
+			includeInIndex = 0;
+			path = UITests.xctest;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		A17B00000000000000000004 /* UITests folder */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = UITests;
+			sourceTree = "<group>";
+		};
+		A17B00000000000000000005 /* UITests Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A17B00000000000000000006 /* UITests Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A17B00000000000000000007 /* UITests Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A17B00000000000000000009 /* UITests target */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A17B00000000000000000008;
+			buildPhases = (A17B00000000000000000005, A17B00000000000000000006, A17B00000000000000000007, );
+			buildRules = ();
+			dependencies = (A17B00000000000000000002, );
+			fileSystemSynchronizedGroups = (A17B00000000000000000004, );
+			name = UITests;
+			productName = UITests;
+			productReference = A17B00000000000000000003;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		A17B0000000000000000000A /* UITests Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_BUNDLE_IDENTIFIER = dev.jayphen.ariatui.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TEST_TARGET_NAME = AriaTUI;
+			};
+			name = Debug;
+		};
+		A17B0000000000000000000B /* UITests Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_BUNDLE_IDENTIFIER = dev.jayphen.ariatui.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TEST_TARGET_NAME = AriaTUI;
+			};
+			name = Release;
+		};
+		A17B00000000000000000008 /* UITests configs */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (A17B0000000000000000000A, A17B0000000000000000000B, );
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+	};
+	rootObject = A17A00000000000000000003;
+}

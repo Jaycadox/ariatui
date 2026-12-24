@@ -46,6 +46,13 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
     } else {
         "every day".to_string()
     };
+    let plan = match &scheduler.source {
+        Some(source) => match &source.error {
+            Some(error) => format!("in sync with {} ({error}) · {plan}", source.name),
+            None => format!("in sync with {} · {plan}", source.name),
+        },
+        None => plan,
+    };
     let mode_style = if scheduler.mode == SpeedMode::Scheduled {
         Style::new().fg(ACCENT)
     } else {

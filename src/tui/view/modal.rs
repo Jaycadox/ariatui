@@ -3,22 +3,23 @@
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Margin, Rect},
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span, Text},
     widgets::{Clear, Paragraph, Wrap},
 };
 
 use crate::{
-    api::FilenameSource,
+    api::{FilenameSource, PairVia},
     routing,
     tui::{
         app::App,
         forms::{Form, Input},
         keys::{FORM_KEYS, GLOBAL_KEYS},
-        modal::{CancelChoice, Confirm, Modal, ModalState, NameChoice, Search},
+        modal::{CancelChoice, Confirm, Modal, ModalState, NameChoice, Search, SyncChoice},
         widgets::{ACCENT, BOLD, DIM, ERROR, OK, WARN, key_hints, panel, popup},
     },
     units::format_bytes,
+    web::pairing,
 };
 
 const WIDTH: u16 = 76;
@@ -30,6 +31,8 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, app: &App, state: &ModalState) {
         Modal::Cancel(choice) => draw_cancel(frame, area, state, choice),
         Modal::Confirm(confirm) => draw_confirm(frame, area, confirm),
         Modal::Search(search) => draw_search(frame, area, search),
+        Modal::Pair(via) => draw_pair(frame, area, app, *via),
+        Modal::Sync(choice) => draw_sync(frame, area, app, state, choice),
         Modal::Help => draw_help(frame, area, app),
     }
 }
@@ -402,6 +405,148 @@ fn draw_search(frame: &mut Frame<'_>, area: Rect, search: &Search) {
     search
         .input
         .render(frame, inner, true, "name, path, link, hash, or error");
+}
+
+fn draw_pair(frame: &mut Frame<'_>, area: Rect, app: &App, via: PairVia) {
+    let route = pairing::route(&app.snapshot.web_ui, via);
+    let mut lines = vec![Line::from(
+        PairVia::ALL
+            .iter()
+            .flat_map(|each| {
+                let style = if *each == via {
+                    Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
+                } else {
+                    DIM
+                };
+                let label = match *each == via {
+                    true => format!("[{}]", each.label()),
+                    false => format!(" {} ", each.label()),
+                };
+                [Span::styled(label, style), Span::raw("  ")]
+            })
+            .collect::<Vec<_>>(),
+    )];
+    let mut keys = vec![("←/→", "change"), ("esc", "close")];
+    let code = route
+        .link
+        .as_deref()
+        .and_then(|link| pairing::qr(link).ok());
+    if let Some(modules) = code {
+        let rows = pairing::qr_text(&modules);
+        // Tabs, address, keys, and the frame around them.
+        if rows.len() + 5 > usize::from(area.height) {
+            let text = "Make the terminal taller to fit the QR code.";
+            lines.push(Line::from(Span::styled(text, WARN)));
+        } else {
+            let style = Style::new().fg(Color::Black).bg(Color::Rgb(255, 255, 255));
+            lines.extend(
+                rows.into_iter()
+                    .map(|row| Line::from(Span::styled(row, style)).centered()),
+            );
+        }
+        lines.push(Line::from(vec![
+            Span::styled("Scan with your phone  ", DIM),
+            Span::raw(route.url.clone().unwrap_or_default()),
+        ]));
+    } else {
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            route.problem.clone().unwrap_or_default(),
+            WARN,
+        )));
+        if let Some(fix) = &route.fix {
+            lines.push(Line::from(vec![
+                Span::styled("f", Style::new().fg(ACCENT)),
+                Span::raw(format!("  {}", fix.label)),
+            ]));
+            keys.insert(1, ("f", "fix"));
+        }
+        lines.push(Line::default());
+    }
+    lines.push(Line::from(key_hints(&keys)).style(DIM));
+    let height = lines
+        .iter()
+        .map(|line| match line.width() as u16 > inner_width() {
+            true => wrapped_height(&line.to_string(), inner_width()),
+            false => 1,
+        })
+        .sum();
+    let inner = frame_popup(frame, area, "Pair a phone".into(), height);
+    frame.render_widget(
+        Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }),
+        inner,
+    );
+}
+
+fn draw_sync(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &App,
+    state: &ModalState,
+    choice: &SyncChoice,
+) {
+    let source = app.snapshot.scheduler.source.as_ref();
+    let tab = |label: &str, on: bool| match on {
+        true => Span::styled(
+            format!("[{label}]  "),
+            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        false => Span::styled(format!(" {label}   "), DIM),
+    };
+    let mut lines = vec![
+        Line::from(vec![
+            tab("Take from", !choice.push),
+            tab("Send to", choice.push),
+        ]),
+        Line::default(),
+    ];
+    for (index, machine) in choice.machines.iter().enumerate() {
+        let selected = index == choice.selected;
+        let note = if source.is_some_and(|source| source.device_id == machine.device_id) {
+            "  this machine follows it"
+        } else if machine.follows_this {
+            "  follows this machine"
+        } else {
+            ""
+        };
+        lines.push(Line::from(vec![
+            Span::styled(if selected { "› " } else { "  " }, Style::new().fg(ACCENT)),
+            Span::styled(
+                machine.name.clone(),
+                if selected { BOLD } else { Style::new() },
+            ),
+            Span::styled(note, DIM),
+        ]));
+    }
+    if choice.machines.is_empty() {
+        let text = match state.busy {
+            true => "Looking for your machines on the tailnet…",
+            false => "None found on your tailnet. Press a to enter an address.",
+        };
+        lines.push(Line::from(Span::styled(text, DIM)));
+    }
+    lines.push(Line::default());
+    let error = error_height(state);
+    let height = lines.len() as u16 + error + 1;
+    let inner = frame_popup(frame, area, "Sync schedule".into(), height);
+    let [body, error_area, keys] = Layout::vertical([
+        Constraint::Length(lines.len() as u16),
+        Constraint::Length(error),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    frame.render_widget(Paragraph::new(Text::from(lines)), body);
+    frame.render_widget(error_paragraph(state), error_area);
+    let mut hints = vec![
+        ("enter", "keep in sync"),
+        ("c", "copy once"),
+        ("←/→", "direction"),
+    ];
+    if source.is_some() {
+        hints.push(("x", "stop"));
+    }
+    hints.push(("a", "address"));
+    frame.render_widget(footer(state, &hints), keys);
 }
 
 fn draw_help(frame: &mut Frame<'_>, area: Rect, app: &App) {

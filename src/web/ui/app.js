@@ -9,7 +9,7 @@ import { Button, Popover, MenuItem, Sparkline, Toaster, LiveDot, Spinner, SpeedI
 import { DownloadsPage } from "./downloads.js";
 import { ActivityPage } from "./activity.js";
 import { SpeedPage } from "./speed.js";
-import { FoldersPage, TorrentsPage, AlertsPage, AccessPage } from "./settings.js";
+import { FoldersPage, TorrentsPage, AlertsPage, AccessPage, PairDialog } from "./settings.js";
 
 const PAGES = [
   { path: "/current", label: "Downloads", icon: "download", key: "1", page: DownloadsPage },
@@ -126,6 +126,7 @@ function App() {
   const conn = useStore(connection);
   const path = useStore(route);
   const page = PAGES.find((entry) => entry.path === path) || PAGES[0];
+  const [pairing, setPairing] = useState(false);
   useLiveTitle(page.label);
   for (const entry of PAGES) useHotkey(entry.key, () => navigate(entry.path), []);
   useEffect(() => {
@@ -139,15 +140,18 @@ function App() {
   const Page = page.page;
   return html`
     <header class="topbar">
-      <a class="brand" href="/current" onClick=${(event) => { event.preventDefault(); navigate("/current"); }}><span class="brand-mark">A</span><span>AriaTUI</span></a>
+      <a class="brand" href="/current" onClick=${(event) => { event.preventDefault(); navigate("/current"); }}><span class="brand-mark">A</span><span>AriaTUI</span>
+        ${state.web_ui.host_name && html`<span class="muted" style="font-weight:400">${state.web_ui.host_name}</span>`}</a>
       <${Nav} path=${page.path} />
       <div class="topbar-right">
         <${Throughput} />
         <${SpeedControl} />
+        <${Button} variant="ghost" icon="phone" aria-label="Pair a phone" data-tip="Pair a phone" data-tip-pos="left" onClick=${() => setPairing(true)} />
         <${ConnectionDot} />
       </div>
     </header>
     <main class="page"><${Page} key=${page.path} /></main>
+    <${PairDialog} open=${pairing} onClose=${() => setPairing(false)} />
     <${Toaster} />`;
 }
 

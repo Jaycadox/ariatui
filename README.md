@@ -2,16 +2,18 @@
 
 Warning: this entire project is vibe coded. Use at your own risk.
 
-AriaTUI is a download manager for Linux: a background daemon that drives `aria2c` and a built-in torrent engine, with a terminal UI, a browser UI, a Firefox extension, and a scriptable CLI on top.
+AriaTUI is a download manager for Linux: a background daemon that drives `aria2c` and a built-in torrent engine, with a terminal UI, a browser UI, an iPhone app, a Firefox extension, and a scriptable CLI on top.
 
 - HTTP(S), FTP, and SFTP through a supervised `aria2c`; torrents and magnets through `librqbit`, with an in-order mode for streaming media
 - numbered download batches that run one at a time
 - manual or scheduled speed limits, with one plan for every day or one per weekday
+- schedules copied between your machines, or kept in sync
 - ETA projections that understand the schedule and the queue
 - regex folder rules
 - automatic retries with backoff for failed downloads
 - Discord notifications
 - a web UI that devices on your Tailscale network can use without logging in
+- an iPhone app that controls your machines and sends them links from the share sheet, paired with a QR code
 - a qBittorrent-compatible API for Sonarr, Radarr, and similar tools
 
 ## Run
@@ -75,11 +77,11 @@ Press `?` in the TUI for this list.
 | Everywhere | `q`/`Ctrl-C` quit · `Tab`/`Shift-Tab`, `h`/`l`, `←`/`→` switch tab · `1`–`7` jump to a tab · `j`/`k`, `↑`/`↓` move · `g`/`G` first/last · `PgUp`/`PgDn` page · paste a link to add it |
 | Current | `a` add link · `p`/`r` pause/resume · `Space` toggle pause · `c` cancel (uses your saved keep/delete choice) · `C` cancel and choose · `P`/`R` pause/resume all · `J`/`K` reorder · `b` set batch · `[`/`]` batch −/+ · `H` hold batch · `S` start batch · `Q` download slots · `/` search · `f` filter · `s` sort · `Enter` details |
 | History | `a` add link · `x` forget selected · `X` clear history · `/` search · `f` filter · `s` sort · `Enter` details |
-| Scheduler | `m`/`Space` manual/scheduled · `Enter`/`e` edit the selected row · `r` new range · `d`/`u` make unlimited |
+| Scheduler | `m`/`Space` manual/scheduled · `y` sync with a machine · `Enter`/`e` edit the selected row · `r` new range · `d`/`u` make unlimited |
 | Torrents | `m`/`Space` cycle streaming mode · `Enter`/`e` edit sizes · `a` add link |
 | Routing | `a` add rule · `Enter`/`e` edit (including the default folder) · `d` delete · `J`/`K` reorder · `t` test a file name |
 | Webhooks | `Enter`/`e` edit · `t` send a test |
-| Web UI | `m`/`Space` enable/disable · `Enter`/`e` edit listener · `t` toggle tailnet access · `a` add trusted network · `A` add allowed host · `d` remove selected |
+| Web UI | `m`/`Space` enable/disable · `p` pair a phone · `Enter`/`e` edit listener · `t` toggle tailnet access · `a` add trusted network · `A` add allowed host · `d` remove selected |
 | Dialogs | `Enter` save · `Tab`/`↑`/`↓` next field · `←`/`→`/`Space` change a choice · `Ctrl-U`/`Ctrl-W` clear line/word · `Esc` cancel |
 
 The TUI never exits on errors: failed actions show a message, and if the daemon goes away it keeps the last state on screen and reconnects on its own.
@@ -89,6 +91,22 @@ The TUI never exits on errors: failed actions show a message, and if the daemon 
 Displayed speeds come from byte-counter deltas rather than aria2's instantaneous sample: isolated outliers are rejected, fast and slow averages are blended, and sustained changes become the new baseline. Short stalls decay smoothly; long stalls clear the ETA. Pauses and holds reset sampling so idle time is never averaged in.
 
 In scheduled mode the ETA is a queue simulation: it accounts for hourly caps, your usual Internet speed, measured utilization, slot backfilling, batch order, held downloads, and bandwidth freed as other downloads finish. Manually paused downloads are never assumed to resume. Schedule boundaries follow local time, including DST changes.
+
+### Sharing a schedule between machines
+
+A machine can take its schedule from another one, or send its own there: once, or by keeping in sync. Look for **Sync** next to the schedule in the web UI, the iPhone app, and a remote's settings in the Firefox extension, press `y` on the TUI's Scheduler tab, or use the CLI:
+
+```bash
+ariatui schedule machines                # your other machines, found over Tailscale
+ariatui schedule pull desktop            # copy desktop's schedule here
+ariatui schedule pull desktop --keep     # and keep following it
+ariatui schedule push laptop --keep      # make laptop follow this machine
+ariatui schedule unsync                  # stop following; the schedule stays as it is
+```
+
+The daemons do the syncing, so nothing else has to stay open. A follower asks for changes every 20 seconds, keeps the last schedule it got when the other machine is away, and can't be edited until it stops syncing. Only the hourly plans are shared: each machine keeps its own manual limit, usual speed, and choice between manual and scheduled mode.
+
+Both machines need this version and their web UI on, and must let each other in. Machines outside your tailnet can be given by address.
 
 ## Web UI
 
@@ -102,13 +120,35 @@ There are no passwords, PINs, or sessions. A request is let in because of where 
 
 Everyone else gets a "not allowed" page. Because access follows the network, the server also refuses requests whose `Host` header is a public domain name (which blocks DNS-rebinding attacks from web pages) and refuses cross-site requests that change anything. If you put AriaTUI behind a reverse proxy with its own domain, allow that name with `ariatui web allow-host downloads.example.com`.
 
+`tailscale serve` can put the web UI on HTTPS for your tailnet. Requests it forwards are judged by the device that sent them, like any other tailnet device, and requests from Tailscale Funnel (the public internet) are always refused.
+
 The web UI and the Access page show the URL other tailnet devices should open (its MagicDNS name) and which devices used it recently.
 
-The UI is a Preact + htm single-page app with no build step: the files in `src/web/ui/` are embedded into the binary and served with content-hashed URLs. State streams over server-sent events, and the browser sends the same requests as the CLI to `POST /api/request`.
+The UI is a Preact + htm single-page app with no build step: the files in `src/web/ui/` are embedded into the binary and served with content-hashed URLs. State streams over server-sent events (`GET /api/events`; add `?delta=true` for the full state once and then only what changes), and the browser sends the same requests as the CLI to `POST /api/request`.
 
 ### qBittorrent API
 
 Sonarr, Radarr, and similar tools can add AriaTUI as a qBittorrent download client pointing at the web UI's address and port; any username and password work. They are subject to the same access rules, so run them on this machine, on your tailnet, or in a trusted network.
+
+## iPhone app
+
+`ios/` has a native app for iOS 15.2 and later. It doesn't download anything itself: it adds, watches, and manages downloads on your machines, and its share sheet takes links from any app. See [its README](ios/README.md) for installing it.
+
+To add a machine, show its pairing code and scan it with the phone's camera or the app:
+
+- web UI: the phone button in the top bar, or **Access → Pair a phone**;
+- TUI: `p` on the Web UI tab;
+- CLI: `ariatui web pair`, with `--via lan`, `--via tailscale`, or `--via https` to choose the route.
+
+Each route has its own code:
+
+| Route | Works | Needs |
+|---|---|---|
+| LAN | on the same network, unencrypted | the network to be trusted, which lets every device on it in |
+| Tailscale IP | anywhere, encrypted by Tailscale | Tailscale on the phone |
+| Tailscale HTTPS | anywhere, with a certificate too | HTTPS certificates turned on for your tailnet |
+
+If a route isn't ready, the dialog says why and offers the change it needs; `--fix` does the same on the command line. For HTTPS that is `tailscale serve` on a port of its own, which needs your user to be the Tailscale operator (`sudo tailscale set --operator=$USER`). The code holds only a name and an address, so it grants nothing by itself.
 
 ## Firefox extension
 

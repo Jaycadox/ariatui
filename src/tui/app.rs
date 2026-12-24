@@ -11,7 +11,7 @@ use super::{
     forms::{Form, FormKind},
     input::TextInput,
     keys::Tab,
-    modal::{Modal, ModalState},
+    modal::{Modal, ModalState, SyncChoice},
     plan,
 };
 use crate::{
@@ -42,6 +42,8 @@ pub enum ReplyTo {
     Modal { id: u64 },
     /// The add dialog probed a link; offer a filename choice or add it.
     Resolve { id: u64, add: AddDownload },
+    /// Fill the open schedule sync dialog with the machines found.
+    Machines { id: u64 },
 }
 
 #[derive(Debug, Clone)]
@@ -201,6 +203,18 @@ impl App {
                 }
                 Err(error) => self.fail_modal(id, error),
             },
+            ReplyTo::Machines { id } => match result {
+                Ok(payload) => {
+                    if let Some(state) = self.modal.as_mut().filter(|modal| modal.id == id)
+                        && let Modal::Sync(choice) = &mut state.modal
+                        && let Some(Payload::Machines(machines)) = payload
+                    {
+                        state.busy = false;
+                        choice.machines = machines;
+                    }
+                }
+                Err(error) => self.fail_modal(id, error),
+            },
             ReplyTo::Resolve { id, add } => {
                 if self.modal_id() != Some(id) {
                     return; // the dialog was closed while the link was probed
@@ -214,6 +228,18 @@ impl App {
                 }
             }
         }
+    }
+
+    pub(super) fn open_schedule_sync(&mut self) {
+        self.open(Modal::Sync(SyncChoice::default()));
+        let Some(modal) = self.modal.as_mut() else {
+            return;
+        };
+        modal.busy = true;
+        self.outgoing.push(Outgoing {
+            request: Request::FindMachines,
+            reply: ReplyTo::Machines { id: modal.id },
+        });
     }
 
     fn apply_snapshot(&mut self, snapshot: Snapshot) {
@@ -437,7 +463,7 @@ fn added_message(payload: Option<&Payload>) -> Option<String> {
             Some(format!("Queued {} in {}", added.name, added.directory))
         }
         Payload::Added(added) => Some(format!("{} was already queued", added.name)),
-        Payload::Resolved(_) => None,
+        Payload::Resolved(_) | Payload::Machines(_) => None,
     }
 }
 

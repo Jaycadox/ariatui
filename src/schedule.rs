@@ -37,6 +37,7 @@ pub fn snapshot(now: DateTime<Local>, settings: &Settings) -> SchedulerSnapshot 
         today_limits_bps: day_bps(&week[usize::from(weekday)]),
         daily_limits_bps: day_bps(&settings.schedule),
         weekly_limits_bps: settings.weekly_plan().iter().map(day_bps).collect(),
+        source: settings.schedule_source.clone(),
     }
 }
 

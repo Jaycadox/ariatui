@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Scheme LastUpgradeVersion="2630" version="1.7">
+   <BuildAction parallelizeBuildables="YES" buildImplicitDependencies="YES">
+      <BuildActionEntries>
+         <BuildActionEntry buildForTesting="YES" buildForRunning="YES" buildForProfiling="YES" buildForArchiving="YES" buildForAnalyzing="YES"><BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="A17A0000000000000000001A" BuildableName="AriaTUI.app" BlueprintName="AriaTUI" ReferencedContainer="container:AriaTUI.xcodeproj"/></BuildActionEntry>
+      </BuildActionEntries>
+   </BuildAction>
+   <TestAction buildConfiguration="Debug">
+      <Testables><TestableReference skipped="NO"><BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="A17A0000000000000000000E" BuildableName="Tests.xctest" BlueprintName="Tests" ReferencedContainer="container:AriaTUI.xcodeproj"/></TestableReference><TestableReference skipped="NO"><BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="A17B00000000000000000009" BuildableName="UITests.xctest" BlueprintName="UITests" ReferencedContainer="container:AriaTUI.xcodeproj"/></TestableReference></Testables>
+   </TestAction>
+   <LaunchAction buildConfiguration="Debug"><BuildableProductRunnable runnableDebuggingMode="0"><BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="A17A0000000000000000001A" BuildableName="AriaTUI.app" BlueprintName="AriaTUI" ReferencedContainer="container:AriaTUI.xcodeproj"/></BuildableProductRunnable></LaunchAction>
+   <ProfileAction buildConfiguration="Release"><BuildableProductRunnable runnableDebuggingMode="0"><BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="A17A0000000000000000001A" BuildableName="AriaTUI.app" BlueprintName="AriaTUI" ReferencedContainer="container:AriaTUI.xcodeproj"/></BuildableProductRunnable></ProfileAction>
+   <ArchiveAction buildConfiguration="Release"/>
+</Scheme>

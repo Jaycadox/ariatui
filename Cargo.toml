@@ -14,6 +14,7 @@ futures = "0.3"
 ipnet = "2.12"
 libc = "0.2"
 librqbit = { version = "8.1.1", default-features = false, features = ["rust-tls"] }
+qrcode = { version = "0.14", default-features = false }
 rand = "0.10"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 regex = "1.12"

@@ -10,7 +10,7 @@ use color_eyre::eyre::{Context, Result, bail};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::{
-    api::{ApiError, SettingsPatch},
+    api::{ApiError, ScheduleSource, SettingsPatch, SharedSchedule},
     persist,
     routing::{self, RoutingRule},
     units, web,
@@ -194,6 +194,8 @@ pub struct Settings {
     pub torrent_streaming_mode: TorrentStreamingMode,
     pub torrent_head_size_mib: u32,
     pub torrent_tail_size_mib: u32,
+    /// The machine whose schedule this one follows.
+    pub schedule_source: Option<ScheduleSource>,
 }
 
 impl Default for Settings {
@@ -221,6 +223,7 @@ impl Default for Settings {
             torrent_streaming_mode: TorrentStreamingMode::Off,
             torrent_head_size_mib: 32,
             torrent_tail_size_mib: 4,
+            schedule_source: None,
         }
     }
 }
@@ -371,8 +374,45 @@ impl Settings {
         if let Some(behavior) = patch.remembered_cancel_behavior {
             next.remembered_cancel_behavior = behavior;
         }
+        if let Some(source) = &self.schedule_source
+            && !next.same_schedule(self)
+        {
+            bail!(ApiError::invalid(format!(
+                "the schedule follows {}; edit it there, or stop syncing first",
+                source.name
+            )));
+        }
         next.validate()?;
         Ok(next)
+    }
+
+    fn same_schedule(&self, other: &Self) -> bool {
+        self.schedule_per_day == other.schedule_per_day
+            && self.schedule == other.schedule
+            && self.weekly_plan() == other.weekly_plan()
+    }
+
+    /// Take over another machine's schedule, following it if `source` is set.
+    /// The mode stays: whether to apply the schedule is up to this machine.
+    pub fn with_schedule(
+        &self,
+        shared: SharedSchedule,
+        source: Option<ScheduleSource>,
+    ) -> Result<Self> {
+        let own = Self {
+            schedule_source: None,
+            ..self.clone()
+        };
+        let next = own.patched(SettingsPatch {
+            schedule_per_day: Some(shared.per_day),
+            daily_schedule: Some(shared.daily),
+            weekly_schedule: Some(shared.weekly),
+            ..Default::default()
+        })?;
+        Ok(Self {
+            schedule_source: source,
+            ..next
+        })
     }
 
     /// The stored per-day plan, Monday first. An unconfigured plan starts as
@@ -550,5 +590,44 @@ directory = "/tmp"
             ]
         );
         assert!(serde_json::from_str::<Limit>(r#""fast""#).is_err());
+    }
+
+    #[test]
+    fn a_followed_schedule_is_taken_whole_and_locked() {
+        let day = vec![Limit::bytes(1024); 24];
+        let shared = SharedSchedule {
+            device_id: "b".into(),
+            host_name: "laptop".into(),
+            per_day: true,
+            daily: day.clone(),
+            weekly: vec![day.clone(); 7],
+            follows: None,
+        };
+        let source = ScheduleSource {
+            name: "laptop".into(),
+            device_id: "b".into(),
+            ..Default::default()
+        };
+        let settings = Settings::default()
+            .with_schedule(shared.clone(), Some(source))
+            .unwrap();
+        assert!(settings.schedule_per_day);
+        assert_eq!(settings.schedule[5], Limit::bytes(1024));
+        assert_eq!(settings.mode, SpeedMode::Manual);
+        let text = toml::to_string_pretty(&settings).unwrap();
+        assert_eq!(toml::from_str::<Settings>(&text).unwrap(), settings);
+
+        let edit = |limits| SettingsPatch {
+            daily_schedule: Some(limits),
+            queue_slots: Some(5),
+            ..Default::default()
+        };
+        let refused = settings.patched(edit(vec![Limit::UNLIMITED; 24]));
+        assert!(refused.unwrap_err().to_string().contains("follows laptop"));
+        // Saving it unchanged, and changing other things, still works.
+        assert_eq!(settings.patched(edit(day)).unwrap().queue_slots, 5);
+        // Copying replaces it and stops following.
+        let copied = settings.with_schedule(shared, None).unwrap();
+        assert_eq!(copied.schedule_source, None);
     }
 }

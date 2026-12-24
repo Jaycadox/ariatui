@@ -32,6 +32,7 @@ The extension only needs Firefox's permission to talk to a remote's host. Hosts 
 Open them from the gear in the dialog, the toolbar button's context menu, or `about:addons`.
 
 - **Remotes:** name, address, and default batch, with a live connection status for each.
+- **Schedule** on a remote copies its speed schedule from or to another of your machines, or keeps the two in sync.
 - **Skip the dialog:** queue straight from the menu with the detected name and the folder rules' choice. The dialog still opens if a remote needs attention or rejects the link.
 - **Notify when queued:** a system notification naming the file and folder. Click it to open the web UI.
 
@@ -47,7 +48,7 @@ For iterating on the extension. Firefox removes temporary add-ons when it exits.
 On Firefox Nightly or Developer Edition:
 
 1. In `about:config`, set `xpinstall.signatures.required` to `false`.
-2. Package the extension with `./scripts/package_firefox_extension.sh`. It prints the output path, usually `dist/download-via-ariatui-0.3.1.xpi`.
+2. Package the extension with `./scripts/package_firefox_extension.sh`. It prints the output path, usually `dist/download-via-ariatui-0.4.0.xpi`.
 3. In `about:addons`, open the gear menu, choose **Install Add-on From File…**, and pick the `.xpi`.
 
 The install survives restarts. Unsigned installs don't update themselves: rebuild and reinstall after changes.

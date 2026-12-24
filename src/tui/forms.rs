@@ -8,8 +8,8 @@ use crossterm::event::{KeyCode, KeyEvent};
 use super::{input::TextInput, plan};
 use crate::{
     api::{
-        AddDownload, Request, RoutingPatch, SettingsPatch, Snapshot, TorrentStreamingPatch,
-        WebUiPatch, WebhookPatch,
+        AddDownload, Request, RoutingPatch, ScheduleSync, SettingsPatch, Snapshot, SyncDirection,
+        TorrentStreamingPatch, WebUiPatch, WebhookPatch,
     },
     links,
     routing::{self, RoutingRule},
@@ -39,6 +39,10 @@ pub enum FormKind {
     Listener,
     TrustedNetwork,
     AllowedHost,
+    /// Share the schedule with a machine that wasn't found by itself.
+    SyncAddress {
+        push: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -104,6 +108,8 @@ pub enum FormEvent {
 }
 
 const TORRENT_MODES: &[&str] = &["Off", "Start first", "Start and end first"];
+const SYNC_DIRECTIONS: &[&str] = &["Take from it", "Send to it"];
+const SYNC_WAYS: &[&str] = &["Keep in sync", "Copy once"];
 const PING_MODES: &[&str] = &["No ping", "@everyone", "A user or role ID"];
 
 #[derive(Debug, Clone)]
@@ -208,6 +214,11 @@ impl Form {
                 vec![Field::text("Network", "192.168.1.0/24 or 10.0.0.5", "")]
             }
             FormKind::AllowedHost => vec![Field::text("Host name", "downloads.example.com", "")],
+            FormKind::SyncAddress { push } => vec![
+                Field::text("Machine", "a name or address", ""),
+                Field::choice("Direction", SYNC_DIRECTIONS, usize::from(*push)),
+                Field::choice("How", SYNC_WAYS, 0),
+            ],
         };
         Self {
             kind,
@@ -249,6 +260,7 @@ impl Form {
             FormKind::Listener => "Web UI listener".into(),
             FormKind::TrustedNetwork => "Add trusted network".into(),
             FormKind::AllowedHost => "Add allowed host".into(),
+            FormKind::SyncAddress { .. } => "Sync schedule".into(),
         }
     }
 
@@ -283,6 +295,9 @@ impl Form {
             }
             FormKind::AllowedHost => {
                 "Extra Host names the web UI answers to, for reverse proxies or custom DNS. *.example.com matches subdomains."
+            }
+            FormKind::SyncAddress { .. } => {
+                "The other machine's web UI must be on and let this one in."
             }
         }
     }
@@ -486,6 +501,19 @@ impl Form {
                     allowed_hosts: Some(hosts),
                     ..Default::default()
                 }))
+            }
+            FormKind::SyncAddress { .. } => {
+                if self.text(0).is_empty() {
+                    return Err(invalid(0, "name the other machine"));
+                }
+                Ok(Submit::Send(Request::SyncSchedule(ScheduleSync {
+                    machine: self.text(0).to_string(),
+                    direction: match self.selected(1) {
+                        0 => SyncDirection::Pull,
+                        _ => SyncDirection::Push,
+                    },
+                    keep: self.selected(2) == 0,
+                })))
             }
         }
     }

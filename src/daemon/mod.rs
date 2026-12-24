@@ -3,6 +3,7 @@
 
 mod aria2;
 mod engine;
+mod fleet;
 pub mod lock;
 mod notify;
 mod probe;
@@ -16,11 +17,14 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use color_eyre::eyre::{Context, Result};
 use tokio::{
     signal::unix::{SignalKind, signal},
-    sync::{mpsc, oneshot, watch},
+    sync::{Notify, mpsc, oneshot, watch},
 };
 use tracing::{info, warn};
 
-use self::engine::{Command, Engine};
+use self::{
+    engine::{Command, Engine},
+    fleet::{Fleet, ScheduleChange},
+};
 use crate::{
     api::{ApiError, Payload, Request, ResolvedUrl, Snapshot},
     config::AppConfig,
@@ -45,6 +49,8 @@ pub struct DaemonHandle {
     commands: mpsc::Sender<Command>,
     snapshots: watch::Receiver<Arc<Snapshot>>,
     prober: probe::Prober,
+    network: Arc<Notify>,
+    fleet: Fleet,
 }
 
 impl DaemonHandle {
@@ -66,6 +72,21 @@ impl DaemonHandle {
                 return self.resolve(url).await.map(|r| Some(Payload::Resolved(r)));
             }
             Request::TestWebhook => return self.test_webhook().await.map(|()| None),
+            Request::EnableHttps => return self.enable_https().await.map(|()| None),
+            Request::FindMachines => {
+                let own = &self.snapshot().web_ui;
+                return Ok(Some(Payload::Machines(self.fleet.find(own).await)));
+            }
+            Request::SyncSchedule(sync) => {
+                let own = &self.snapshot().web_ui;
+                return match self.fleet.sync(sync.clone(), own).await? {
+                    Some(change) => self.change_schedule(change).await,
+                    None => Ok(None),
+                };
+            }
+            Request::StopScheduleSync => {
+                return self.change_schedule(ScheduleChange::Stop).await;
+            }
             Request::AddDownload(add) if crate::links::is_http(&add.url) => {
                 Some(self.resolve(&add.url).await?)
             }
@@ -115,6 +136,27 @@ impl DaemonHandle {
         response.await.map_err(|_| stopped())?
     }
 
+    async fn change_schedule(&self, change: ScheduleChange) -> Result<Option<Payload>, ApiError> {
+        self.call(|reply| Command::Schedule { change, reply }).await
+    }
+
+    /// Resolves when addresses should be looked up again right away.
+    pub async fn network_changed(&self) {
+        self.network.notified().await;
+    }
+
+    async fn enable_https(&self) -> Result<(), ApiError> {
+        let web = self.snapshot().web_ui.clone();
+        if !web.enabled {
+            return Err(ApiError::invalid("turn on the web UI first"));
+        }
+        if web.tailscale.https_url.is_none() {
+            web::serve_https(web.port).await?;
+            self.network.notify_one();
+        }
+        Ok(())
+    }
+
     async fn test_webhook(&self) -> Result<(), ApiError> {
         let snapshot = self.snapshot();
         let hooks = &snapshot.webhooks;
@@ -162,8 +204,11 @@ pub async fn run(app: AppContext) -> Result<()> {
         )),
         commands,
         snapshots,
+        network: Arc::default(),
+        fleet: Fleet::new(),
     };
     let engine_task = tokio::spawn(engine.run(receiver));
+    let follow_task = tokio::spawn(fleet::follow(handle.clone()));
     info!("daemon listening on {}", app.paths.socket_path.display());
 
     let mut terminate = signal(SignalKind::terminate())?;
@@ -175,6 +220,7 @@ pub async fn run(app: AppContext) -> Result<()> {
         _ = interrupt.recv() => { info!("received SIGINT"); Ok(()) }
     };
 
+    follow_task.abort();
     let (done, stopped) = oneshot::channel();
     if handle
         .commands

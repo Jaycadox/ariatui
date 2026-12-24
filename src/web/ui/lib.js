@@ -64,6 +64,21 @@ function applyState(state) {
   recordSamples(state);
 }
 
+const LISTS = ["current_downloads", "history_downloads"];
+
+/** The state after one `delta` event (see src/web/stream.rs). */
+function mergeDelta(state, delta) {
+  const next = { ...state, ...delta };
+  for (const list of LISTS) {
+    const change = delta[`${list}_delta`];
+    if (!change) continue;
+    const items = new Map([...state[list], ...change.changed].map((item) => [item.gid, item]));
+    next[list] = (change.order || state[list].map((item) => item.gid)).map((gid) => items.get(gid));
+    delete next[`${list}_delta`];
+  }
+  return next;
+}
+
 function forbid(message) {
   source?.close();
   connection.set({ status: "forbidden", message });
@@ -74,8 +89,9 @@ let retry;
 export function startStream() {
   source?.close();
   clearTimeout(retry);
-  source = new EventSource("/api/events");
+  source = new EventSource("/api/events?delta=true");
   source.onmessage = (event) => applyState(JSON.parse(event.data));
+  source.addEventListener("delta", (event) => applyState(mergeDelta(appState.get(), JSON.parse(event.data))));
   source.onerror = () => {
     if (connection.get().status === "forbidden") return;
     connection.set({ status: navigator.onLine ? "reconnecting" : "offline" });
@@ -445,7 +461,9 @@ const ICONS = {
   pipette: "m2 22 1-1h3l9-9M3 21v-3l9-9m3-3 3.4-3.4a2.1 2.1 0 1 1 3 3L18 9l.4.4a2.1 2.1 0 1 1-3 3l-3.8-3.8a2.1 2.1 0 1 1 3-3l.4.4z",
   brush: "m9.1 11.1 7.7-7.7a2.1 2.1 0 1 1 3 3l-7.7 7.7M5.6 13.6c-1.7 0-3 1.3-3 3 0 1.3-2.4 1.5-2 2 1.1 1.5 3 2 4.5 2 2.2 0 4-1.8 4-4 0-1.7-1.3-3-3-3",
   wifioff: "M12 20h.01M8.5 16.4a5 5 0 0 1 7 0M2 8.8a15 15 0 0 1 4.2-2.8M19 12.9a10 10 0 0 0-2.4-1.7M2 2l20 20",
+  sync: "M21 12a9 9 0 0 1-15.5 6.2L3 16m0 5v-5h5M3 12a9 9 0 0 1 15.5-6.2L21 8m0-5v5h-5",
   globe: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z",
+  phone: "M7 2h10a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zM12 18h.01",
   monitor: "M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM8 21h8M12 17v4",
   network: "M9 2h6v6H9zM2 16h6v6H2zM16 16h6v6h-6zM5 16v-4h14v4M12 12V8",
   sparkles: "M9.9 15.5A2 2 0 0 0 8.5 14l-6.1-1.6a.5.5 0 0 1 0-1L8.5 10A2 2 0 0 0 9.9 8.5l1.6-6.1a.5.5 0 0 1 1 0L14 8.5a2 2 0 0 0 1.5 1.5l6.1 1.6a.5.5 0 0 1 0 1L15.5 14a2 2 0 0 0-1.5 1.5l-1.6 6.1a.5.5 0 0 1-1 0z",

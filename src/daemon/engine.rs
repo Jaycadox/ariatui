@@ -20,6 +20,7 @@ use tracing::{debug, info, warn};
 use super::{
     AppContext,
     aria2::{Aria2, Rpc},
+    fleet::ScheduleChange,
     notify::Notifier,
     queue::{self, QueueAction, QueueBook},
     retry::RetryBook,
@@ -38,7 +39,7 @@ use crate::{
     speed::RollingSpeedTracker,
     state::{Settings, TorrentStreamingMode, validate_queue_batch},
     torrent_engine::{self, TorrentEngine, is_torrent_gid},
-    web::WebRuntime,
+    web::{WebRuntime, pairing},
     webhook::Webhook,
 };
 
@@ -63,6 +64,10 @@ pub enum Command {
         info_hash: String,
         enabled: bool,
     },
+    Schedule {
+        change: ScheduleChange,
+        reply: oneshot::Sender<Reply>,
+    },
     Shutdown {
         done: oneshot::Sender<()>,
     },
@@ -71,6 +76,8 @@ pub enum Command {
 pub struct Engine {
     app: Arc<AppContext>,
     settings: Settings,
+    /// Why the schedule couldn't be synced the last time.
+    sync_error: Option<String>,
     aria2: Aria2,
     torrents: TorrentEngine,
     queue: JsonFile<QueueBook>,
@@ -122,6 +129,7 @@ impl Engine {
             global: GlobalStats::default(),
             queue_summary: QueueSnapshot::default(),
             settings,
+            sync_error: None,
             app,
         };
         Ok((engine, snapshots))
@@ -177,6 +185,9 @@ impl Engine {
                 self.reconcile().await;
                 return;
             }
+            Command::Schedule { change, reply } => {
+                (self.change_schedule(change).map(|()| None), reply)
+            }
             Command::Shutdown { .. } => unreachable!("handled by the run loop"),
         };
         let mut result = result.map_err(|error| ApiError::from_report(&error));
@@ -204,7 +215,12 @@ impl Engine {
     ) -> Result<Option<Payload>> {
         match request {
             Request::Ping | Request::GetSnapshot | Request::Subscribe => {}
-            Request::ResolveUrl { .. } | Request::TestWebhook => {
+            Request::ResolveUrl { .. }
+            | Request::TestWebhook
+            | Request::EnableHttps
+            | Request::FindMachines
+            | Request::SyncSchedule(_)
+            | Request::StopScheduleSync => {
                 unreachable!("answered by the daemon handle without the engine")
             }
             Request::AddDownload(add) => return self.add_download(add, resolved).await.map(Some),
@@ -302,13 +318,55 @@ impl Engine {
             }
             Request::UpdateSettings(patch) => {
                 let next = self.settings.patched(patch)?;
-                if next != self.settings {
-                    next.save(&self.app.paths.state_file)?;
-                    self.settings = next;
-                }
+                self.save_settings(next)?;
             }
         }
         Ok(None)
+    }
+
+    fn save_settings(&mut self, next: Settings) -> Result<()> {
+        if next != self.settings {
+            next.save(&self.app.paths.state_file)?;
+            self.settings = next;
+        }
+        Ok(())
+    }
+
+    fn change_schedule(&mut self, change: ScheduleChange) -> Result<()> {
+        let next = match change {
+            ScheduleChange::Take { shared, source } => {
+                self.sync_error = None;
+                self.settings.with_schedule(shared, source)?
+            }
+            ScheduleChange::Stop => {
+                self.sync_error = None;
+                Settings {
+                    schedule_source: None,
+                    ..self.settings.clone()
+                }
+            }
+            ScheduleChange::Synced { url, result } => {
+                // The answer may arrive after the source was changed.
+                let Some(source) = self.settings.schedule_source.clone() else {
+                    return Ok(());
+                };
+                if source.url != url {
+                    return Ok(());
+                }
+                match result {
+                    Ok(shared) => {
+                        self.sync_error = None;
+                        self.settings.with_schedule(shared, Some(source))?
+                    }
+                    Err(error) => {
+                        warn!("schedule sync with {}: {error}", source.name);
+                        self.sync_error = Some(error.message);
+                        return Ok(());
+                    }
+                }
+            }
+        };
+        self.save_settings(next)
     }
 
     async fn add_download(
@@ -633,13 +691,20 @@ impl Engine {
         }
         let rpc = self.aria2.poll(limit, self.settings.queue_slots).await;
 
+        let mut fresh = false;
         let (mut current, stopped, global) = match &rpc {
             Some(rpc) => match fetch_aria2(rpc, &self.app.config.daemon).await {
-                Ok(lists) => lists,
+                Ok(lists) => {
+                    fresh = true;
+                    lists
+                }
                 Err(error) => {
                     warn!("failed to read aria2 state: {error:#}");
                     self.aria2.note_error(format!("{error:#}"));
-                    Default::default()
+                    // aria2 stops answering while it allocates big files. Its
+                    // downloads are still there, so keep showing them.
+                    let known = self.current.iter().filter(|item| !item.is_torrent());
+                    (known.cloned().collect(), Vec::new(), GlobalStats::default())
                 }
             },
             None => Default::default(),
@@ -698,7 +763,11 @@ impl Engine {
         self.current = current;
 
         let daily_failures = self.process_retries(rpc.as_ref()).await;
-        self.prune_queue();
+        // Without an answer from aria2, a missing download isn't a gone one:
+        // pruning then would lose every batch number and hold.
+        if fresh {
+            self.prune_queue();
+        }
         self.notify(&daily_failures);
         self.flush();
         self.publish();
@@ -789,6 +858,10 @@ impl Engine {
         let web = self.web.borrow().clone();
         let mut history = self.history.get().items.clone();
         queue::attach_metadata(self.queue.get(), &mut history);
+        let mut scheduler = schedule::snapshot(Local::now(), settings);
+        if let Some(source) = &mut scheduler.source {
+            source.error = self.sync_error.clone();
+        }
         Snapshot {
             daemon: DaemonInfo {
                 pid: std::process::id(),
@@ -799,7 +872,7 @@ impl Engine {
                 build_id: self.app.build_id.clone(),
             },
             aria2: self.aria2.status(),
-            scheduler: schedule::snapshot(Local::now(), settings),
+            scheduler,
             torrents: TorrentSettingsSnapshot {
                 mode: settings.torrent_streaming_mode,
                 head_size_mib: settings.torrent_head_size_mib,
@@ -828,6 +901,9 @@ impl Engine {
                 trusted_networks: settings.web_ui_trusted_networks.clone(),
                 allowed_hosts: settings.web_ui_allowed_hosts.clone(),
                 tailscale: web.tailscale,
+                lan: web.lan,
+                host_name: pairing::HOST_NAME.clone(),
+                device_id: pairing::DEVICE_ID.clone(),
                 recent_clients: web.recent_clients,
             },
             global: self.global.clone(),

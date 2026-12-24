@@ -78,6 +78,7 @@ impl Tab {
                 ("m/space", "manual/scheduled"),
                 ("enter/e", "edit"),
                 ("r", "new range"),
+                ("y", "sync with a machine"),
                 ("d/u", "make unlimited"),
             ],
             Self::Torrents => &[
@@ -95,6 +96,7 @@ impl Tab {
             Self::Webhooks => &[("enter/e", "edit"), ("t", "send test")],
             Self::WebUi => &[
                 ("m/space", "enable/disable"),
+                ("p", "pair a phone"),
                 ("enter/e", "edit listener"),
                 ("t", "toggle tailnet access"),
                 ("a", "add trusted network"),
