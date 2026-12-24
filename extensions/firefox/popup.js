@@ -3,8 +3,8 @@
 import { render } from "./vendor/preact.js";
 import { useEffect, useMemo, useRef, useState } from "./vendor/hooks.js";
 import {
-  ApiError, filenameError, formatBytes, getPrefs, getRemotes, isDownloadableUrl, normalizeBatch, preview,
-  rankFilenames, setPrefs, shortUrl, splitExtension,
+  filenameError, formatBytes, getPrefs, getRemotes, isDownloadableUrl, normalizeBatch, preview,
+  rankFilenames, setPrefs, settle, shortUrl, splitExtension,
 } from "./lib/common.js";
 import { Brand, Connect, Icon, Kbd, LiveDot, STATUS_TONE, Spinner, html, useDebounced } from "./ui/kit.js";
 
@@ -13,32 +13,8 @@ const SESSION_ID = params.get("session");
 const IN_WINDOW = !!SESSION_ID;
 document.documentElement.classList.add(IN_WINDOW ? "in-window" : "in-action");
 
-const SOURCE_LABEL = {
-  server: "server",
-  redirect: "redirect",
-  link: "link",
-  address: "address",
-  "link text": "link text",
-  "torrent name": "torrent",
-  fallback: "fallback",
-};
-
-const DIRECTORY_SOURCE = { default: "default", rule: "rule", recent: "recent" };
-
-function errorOf(failure) {
-  return {
-    kind: failure instanceof ApiError ? failure.kind : "server",
-    message: failure?.message || String(failure),
-  };
-}
-
-async function settle(promise) {
-  try {
-    return { data: await promise };
-  } catch (failure) {
-    return { error: errorOf(failure) };
-  }
-}
+const batchText = (remote) => (remote.default_batch == null ? "" : String(remote.default_batch));
+const sourceLabel = (source) => (source === "torrent name" ? "torrent" : source);
 
 function closeDialog() {
   if (!IN_WINDOW) {
@@ -154,7 +130,7 @@ function NameField({ name, setName, touched, ranked, error, inputRef, onEnter })
   return html`<div class="field">
     <label class="field-label" for="name">File name
       ${best && best.name === name && best.source !== "fallback" &&
-        html`<span class="muted">· from ${SOURCE_LABEL[best.source] || best.source}</span>`}
+        html`<span class="muted">· from ${sourceLabel(best.source)}</span>`}
     </label>
     <input id="name" ref=${inputRef} class=${`input mono ${error ? "invalid" : ""}`} value=${name} spellcheck="false"
       autocomplete="off" onFocus=${onFocus} onInput=${(event) => setName(event.currentTarget.value, true)}
@@ -162,7 +138,7 @@ function NameField({ name, setName, touched, ranked, error, inputRef, onEnter })
     ${error && html`<span class="hint error-text">${error}</span>`}
     ${alternatives.length > 0 && html`<div class="chips" aria-label="Other names">
       ${alternatives.map((entry) => html`<button class="chip" type="button" title=${entry.name} onClick=${() => setName(entry.name, true)}>
-        <span class="chip-source">${SOURCE_LABEL[entry.source] || entry.source}</span><span class="truncate mono">${entry.name}</span>
+        <span class="chip-source">${sourceLabel(entry.source)}</span><span class="truncate mono">${entry.name}</span>
       </button>`)}
     </div>`}
   </div>`;
@@ -215,9 +191,7 @@ function DirectoryField({ value, overridden, setDirectory, resetDirectory, direc
   if (destination?.error) {
     status = html`<span class="error-text">${destination.error}</span>`;
   } else if (destination && !overridden) {
-    status = destination.fallback || destination.pattern === undefined
-      ? html`<span><${Icon} name="route" size=${12} /> Default folder</span>`
-      : html`<span><${Icon} name="route" size=${12} /> Matched rule <code>${destination.pattern}</code></span>`;
+    status = html`<span><${Icon} name="route" size=${12} /> ${destination.rule == null ? "Default folder" : `Folder rule ${destination.rule + 1}`}</span>`;
   } else if (destination && overridden) {
     status = destination.exists
       ? html`<span class="ok-text"><${Icon} name="check" size=${12} /> Folder exists</span>`
@@ -242,7 +216,7 @@ function DirectoryField({ value, overridden, setDirectory, resetDirectory, direc
             class=${`menu-item ${index === active ? "on" : ""}`} onMouseEnter=${() => setActive(index)} onClick=${() => pick(entry.path)}>
           <${Icon} name=${entry.source === "recent" ? "history" : entry.source === "rule" ? "route" : "folder"} size=${13} />
           <span class="grow truncate mono" title=${entry.path}>${entry.path}</span>
-          <span class="menu-tag">${DIRECTORY_SOURCE[entry.source] || entry.source}</span>
+          <span class="menu-tag">${entry.source}</span>
         </button>`)}
       </div>`}
     </div>
@@ -282,6 +256,7 @@ function App() {
   const [remoteId, setRemoteId] = useState(null);
   const [url, setUrl] = useState("");
   const [conn, setConn] = useState({ state: "checking" });
+  // state: idle | loading | ready | unresolved (couldn't probe, still downloadable) | invalid
   const [link, setLink] = useState({ state: "idle", data: null });
   const [directories, setDirectories] = useState({ default: "", directories: [] });
   const [name, setNameValue] = useState("");
@@ -304,7 +279,7 @@ function App() {
       setBoot({ remotes, prefs, session });
       setRemoteId(chosen.id);
       setUrl(session?.url || "");
-      setBatch(chosen.default_batch === null || chosen.default_batch === undefined ? "" : String(chosen.default_batch));
+      setBatch(batchText(chosen));
       if (session?.draft) {
         setNameValue(session.draft.name || "");
         setNameTouched(!!session.draft.nameTouched);
@@ -345,20 +320,17 @@ function App() {
       setConn({ state: "ok" });
       setDirectories(result.directories.data);
       if (!urlValid) return;
-      if (result.link.error) {
-        setLink({ state: "unresolved", data: { warning: result.link.error.message } });
-      } else if (result.link.data?.ok === false) {
-        setLink({ state: "invalid", data: result.link.data });
-      } else {
-        setLink({ state: result.link.data?.unresolved ? "unresolved" : "ready", data: result.link.data });
-      }
+      const { data, error } = result.link;
+      if (error) setLink({ state: "unresolved", data: { warning: error.message } });
+      else if (!data.ok) setLink({ state: "invalid", data: null, error: data.error });
+      else setLink({ state: data.resolved.warning ? "unresolved" : "ready", data: data.resolved });
     })();
     return () => {
       cancelled = true;
     };
-  }, [remote?.id, remote?.token, settledUrl, reload]);
+  }, [remote?.id, settledUrl, reload]);
 
-  /* recheck when the user comes back after signing in or starting the daemon */
+  /* recheck when the user comes back after fixing access or starting the daemon */
   useEffect(() => {
     const onFocus = () => {
       if (conn.state !== "ok" && conn.state !== "checking") setReload((count) => count + 1);
@@ -369,7 +341,7 @@ function App() {
 
   const torrent = link.data?.kind === "magnet" || link.data?.kind === "torrent" || /^magnet:/i.test(settledUrl);
   const ranked = useMemo(
-    () => (urlValid ? rankFilenames({ url: settledUrl, linkText: boot?.session?.linkText, server: link.data }) : []),
+    () => (urlValid ? rankFilenames({ url: settledUrl, linkText: boot?.session?.linkText, resolved: link.data }) : []),
     [settledUrl, urlValid, link.data, boot],
   );
 
@@ -404,14 +376,12 @@ function App() {
   useEffect(() => {
     if (!remote || conn.state !== "ok") return undefined;
     let cancelled = false;
-    preview(remote, "destination", JSON.parse(destinationQuery))
-      .then((result) => !cancelled && setDestination(result))
-      .catch((error) => {
-        if (cancelled) return;
-        const failure = errorOf(error);
-        if (failure.kind === "server") setDestination({ error: failure.message });
-        else setConn({ state: failure.kind, message: failure.message });
-      });
+    settle(preview(remote, "destination", JSON.parse(destinationQuery))).then(({ data, error }) => {
+      if (cancelled) return;
+      if (!error) setDestination(data);
+      else if (error.kind === "server") setDestination({ error: error.message });
+      else setConn({ state: error.kind, message: error.message });
+    });
     return () => {
       cancelled = true;
     };
@@ -431,7 +401,7 @@ function App() {
   } catch (error) {
     batchError = error.message;
   }
-  const nameProblem = torrent || !urlValid ? null : filenameError(name);
+  const nameProblem = torrent || !urlValid ? null : filenameError(name) || destination?.name_error || null;
   const destinationStale = destinationQuery !== JSON.stringify({ name: routingName, directory: directory?.trim() || null });
   const ready = !!remote && conn.state === "ok" && urlValid && link.state !== "invalid" && !nameProblem && !batchError
     && !destination?.error && !(overridden && !directory.trim());
@@ -445,7 +415,6 @@ function App() {
       filename: torrent ? null : name.trim(),
       directory: overridden ? directory.trim() : null,
       batch: normalizeBatch(batch),
-      destinationLabel: destination?.directory || directoryValue,
       linkText: boot.session?.linkText,
       pageTitle: boot.session?.pageTitle,
       draft: { name, nameTouched, directory, batch },
@@ -469,14 +438,12 @@ function App() {
     setDestination(null);
     if (!SESSION_ID) void setPrefs({ default_remote_id: id });
     if (next && !boot.session?.draft) {
-      setBatch(next.default_batch === null || next.default_batch === undefined ? "" : String(next.default_batch));
+      setBatch(batchText(next));
     }
   };
 
   const onConnected = async () => {
-    await browser.runtime.sendMessage({ type: "forget", remoteId }).catch(() => {});
-    const remotes = await getRemotes();
-    setBoot((current) => ({ ...current, remotes }));
+    await browser.runtime.sendMessage({ type: "refresh", remoteId }).catch(() => {});
     setReload((count) => count + 1);
   };
 
@@ -512,13 +479,13 @@ function App() {
 
       ${urlValid && html`<${SourceCard} url=${settledUrl} link=${link.data} linkState=${link.state}
         torrentName=${torrent ? ranked[0]?.name : null} />`}
-      ${link.state === "invalid" && html`<div class="error-banner"><${Icon} name="alert" />${link.data?.error}</div>`}
+      ${link.state === "invalid" && html`<div class="error-banner"><${Icon} name="alert" />${link.error}</div>`}
 
       ${conn.state !== "ok" && conn.state !== "checking" && html`<${Connect} remote=${remote} kind=${conn.state}
         message=${conn.message} onResolved=${onConnected} />`}
 
       ${urlValid && conn.state !== "checking" && conn.state !== "ok" ? null : urlValid && html`<div class="form-fields">
-        ${!torrent && html`<${NameField} name=${name} setName=${setName} touched=${nameTouched} ranked=${ranked} error=${nameTouched ? nameProblem : null}
+        ${!torrent && html`<${NameField} name=${name} setName=${setName} touched=${nameTouched} ranked=${ranked} error=${nameTouched || destination?.name_error ? nameProblem : null}
           inputRef=${nameRef} onEnter=${submit} />`}
         <${DirectoryField} value=${directoryValue} overridden=${overridden} setDirectory=${setDirectory}
           resetDirectory=${() => setDirectoryValue(null)} directories=${directories.directories || []}

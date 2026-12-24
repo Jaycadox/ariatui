@@ -1,7 +1,7 @@
 // Shared runtime: rendering, the live state store, API calls, formatting,
 // and hooks for live previews and autosave. No build step: plain ES modules.
 import { h } from "preact";
-import { useEffect, useReducer, useRef, useState, useCallback } from "preact/hooks";
+import { useCallback, useEffect, useReducer, useRef, useState } from "preact/hooks";
 import htm from "htm";
 
 export const html = htm.bind(h);
@@ -38,102 +38,91 @@ export function useStore(store) {
 
 /** The latest daemon state, pushed over the live stream. */
 export const appState = createStore(null);
-/** Stream health: connecting | live | reconnecting | offline. */
-export const connection = createStore({ status: "connecting", at: 0 });
+/** Stream health: connecting | live | reconnecting | offline | forbidden. */
+export const connection = createStore({ status: "connecting" });
 /** Rolling throughput samples for sparklines. */
 export const samples = createStore({ global: [], items: {} });
 
-const SAMPLE_LIMIT = 90;
+const GLOBAL_SAMPLES = 90;
+const ITEM_SAMPLES = 60;
 
 function recordSamples(state) {
-  const at = Date.now();
   samples.set((previous) => {
-    const global = [...previous.global, { at, down: state.global.download_speed_bps, up: state.global.upload_speed_bps }];
-    while (global.length > SAMPLE_LIMIT) global.shift();
+    const global = [...previous.global, { down: state.global.download_speed_bps, up: state.global.upload_speed_bps }].slice(-GLOBAL_SAMPLES);
     const items = {};
     for (const item of state.current_downloads) {
-      const series = [...(previous.items[item.gid] || []), item.download_speed_bps];
-      while (series.length > 60) series.shift();
-      items[item.gid] = series;
+      items[item.gid] = [...(previous.items[item.gid] || []), item.download_speed_bps].slice(-ITEM_SAMPLES);
     }
     return { global, items };
   });
 }
 
-export function applyState(state) {
+function applyState(state) {
   if (!state) return;
   appState.set(state);
-  connection.set({ status: "live", at: Date.now() });
+  connection.set({ status: "live" });
   recordSamples(state);
 }
 
-function toLogin() {
-  const next = location.pathname + location.search;
-  location.replace(`/login?next=${encodeURIComponent(next)}`);
+function forbid(message) {
+  source?.close();
+  connection.set({ status: "forbidden", message });
 }
 
 let source;
+let retry;
 export function startStream() {
-  if (source) source.close();
-  source = new EventSource("/api/ui/events");
+  source?.close();
+  clearTimeout(retry);
+  source = new EventSource("/api/events");
   source.onmessage = (event) => applyState(JSON.parse(event.data));
-  source.addEventListener("unauthorized", toLogin);
-  source.onerror = async () => {
-    connection.set({ ...connection.get(), status: navigator.onLine ? "reconnecting" : "offline" });
-    try {
-      const response = await fetch("/api/ui/state", { credentials: "same-origin" });
-      if (response.status === 401) toLogin();
-    } catch (_) {
-      /* the stream reconnects on its own */
-    }
+  source.onerror = () => {
+    if (connection.get().status === "forbidden") return;
+    connection.set({ status: navigator.onLine ? "reconnecting" : "offline" });
+    // EventSource retries network errors itself but gives up on HTTP errors.
+    // Ask once why, then try again.
+    if (source.readyState !== EventSource.CLOSED) return;
+    getJson("/api/state").then(applyState, () => {}).finally(() => {
+      if (connection.get().status !== "forbidden") retry = setTimeout(startStream, 3000);
+    });
   };
 }
-addEventListener("offline", () => connection.set({ ...connection.get(), status: "offline" }));
+addEventListener("offline", () => connection.set({ status: "offline" }));
 addEventListener("online", () => startStream());
 
 /* ---------------- API ---------------- */
-async function post(url, body) {
-  const response = await fetch(url, {
-    method: "POST",
-    credentials: "same-origin",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (response.status === 401) {
-    toLogin();
-    throw new Error("Signed out");
+class ApiError extends Error {
+  constructor(message, code) {
+    super(message);
+    this.code = code;
   }
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
-  return data;
 }
 
-/** Runs a mutation and applies the fresh state it returns. */
-export async function act(type, payload = {}) {
-  const data = await post("/api/ui/action", { type, ...payload });
-  applyState(data.state);
-  return data.result;
+async function call(url, { body, signal } = {}) {
+  const init = body === undefined
+    ? { signal }
+    : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal };
+  const response = await fetch(url, init);
+  const data = await response.json().catch(() => null);
+  if (response.ok) return data;
+  const message = data?.error?.message || `Request failed (${response.status})`;
+  if (response.status === 403) forbid(message);
+  throw new ApiError(message, data?.error?.code);
 }
+
+export const getJson = (url, signal) => call(url, { signal });
+
+/** Runs a daemon request, applies the fresh state it returns, and resolves to its payload. */
+export async function request(method, params) {
+  const data = await call("/api/request", { body: params === undefined ? { method } : { method, params } });
+  applyState(data.state);
+  return data.payload;
+}
+
+export const updateSettings = (patch) => request("update_settings", patch);
 
 /** Side-effect-free server validation / preview. */
-export function preview(type, payload = {}, signal) {
-  return fetch("/api/ui/preview", {
-    method: "POST",
-    credentials: "same-origin",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ type, ...payload }),
-    signal,
-  }).then((response) => {
-    if (response.status === 401) toLogin();
-    return response.json();
-  });
-}
-
-export async function getJson(url, signal) {
-  const response = await fetch(url, { credentials: "same-origin", signal });
-  if (response.status === 401) toLogin();
-  return response.json();
-}
+export const preview = (type, fields = {}, signal) => call("/api/preview", { body: { type, ...fields }, signal });
 
 /* ---------------- toasts ---------------- */
 export const toasts = createStore([]);
@@ -145,7 +134,7 @@ export function toast(title, options = {}) {
 }
 export const toastError = (error) => toast(error?.message || String(error), { kind: "error", duration: 5000 });
 
-/** Wraps an action so callers get a busy flag and errors become toasts. */
+/** Wraps an action so callers get a busy key and errors become toasts. */
 export function useAction() {
   const [busy, setBusy] = useState(null);
   const run = useCallback(async (key, fn) => {
@@ -173,7 +162,11 @@ export function navigate(path) {
 addEventListener("popstate", () => route.set(location.pathname));
 
 /* ---------------- formatting (mirrors src/units.rs) ---------------- */
+const KIB = 1024;
+const MIB = KIB ** 2;
+const GIB = KIB ** 3;
 const UNITS = ["B", "KiB", "MiB", "GiB", "TiB"];
+
 export function formatBytes(bytes) {
   let value = Number(bytes) || 0;
   let index = 0;
@@ -186,21 +179,19 @@ export function formatBytes(bytes) {
 export const formatSpeed = (bps) => `${formatBytes(bps)}/s`;
 export const formatCap = (bps) => (bps == null ? "Unlimited" : formatSpeed(bps));
 
+/** Exact, re-parseable form: `10M`, `256K`, `unlimited`. */
 export function formatLimit(bps) {
   if (bps == null) return "unlimited";
-  const G = 1024 ** 3;
-  const M = 1024 ** 2;
-  if (bps >= G && bps % G === 0) return `${bps / G}G`;
-  if (bps >= M && bps % M === 0) return `${bps / M}M`;
-  if (bps >= 1024 && bps % 1024 === 0) return `${bps / 1024}K`;
+  for (const [suffix, size] of [["G", GIB], ["M", MIB], ["K", KIB]]) {
+    if (bps >= size && bps % size === 0) return `${bps / size}${suffix}`;
+  }
   return String(bps);
 }
 
 /** Compact label for chart cells and chips, e.g. `1.5M`, `256K`, `∞`. */
 export function shortLimit(bps) {
   if (bps == null) return "∞";
-  const steps = [["G", 1024 ** 3], ["M", 1024 ** 2], ["K", 1024]];
-  for (const [suffix, size] of steps) {
+  for (const [suffix, size] of [["G", GIB], ["M", MIB], ["K", KIB]]) {
     if (bps >= size) {
       const value = bps / size;
       return `${value >= 10 || Number.isInteger(value) ? Math.round(value) : value.toFixed(1)}${suffix}`;
@@ -211,22 +202,22 @@ export function shortLimit(bps) {
 
 const MULTIPLIERS = {
   "": 1, B: 1, BYTE: 1, BYTES: 1,
-  K: 1024, KB: 1024, KIB: 1024, KBYTE: 1024, KBYTES: 1024, KBPS: 1024, KIBPS: 1024,
-  M: 1024 ** 2, MB: 1024 ** 2, MIB: 1024 ** 2, MBPS: 1024 ** 2, MIBPS: 1024 ** 2, MPBS: 1024 ** 2,
-  G: 1024 ** 3, GB: 1024 ** 3, GIB: 1024 ** 3, GBPS: 1024 ** 3, GIBPS: 1024 ** 3,
+  K: KIB, KB: KIB, KIB, KBYTE: KIB, KBYTES: KIB,
+  M: MIB, MB: MIB, MIB, MPBS: MIB,
+  G: GIB, GB: GIB, GIB,
 };
 
-/** Parses a typed speed the same way the daemon does. */
+/** Parses a typed speed the same way the daemon does, for instant feedback. */
 export function parseLimit(input) {
   const value = String(input ?? "").trim();
-  if (value.toLowerCase() === "unlimited" || value === "∞") return { ok: true, bps: null, label: "Unlimited" };
+  if (value.toLowerCase() === "unlimited") return { ok: true, bps: null, label: "Unlimited" };
   if (!value) return { ok: false, empty: true, error: "Type a speed like 500K, 10M or unlimited" };
-  const match = value.match(/^([\d.]*)(.*)$/);
-  if (!match[1]) return { ok: false, error: "Start with a number, or type “unlimited”" };
-  const base = Number(match[1]);
+  const [, digits, rest] = value.match(/^([\d.]*)(.*)$/);
+  if (!digits) return { ok: false, error: "Start with a number, or type “unlimited”" };
+  const base = Number(digits);
   if (!Number.isFinite(base) || base < 0) return { ok: false, error: "That number doesn’t look right" };
-  const suffix = match[2].trim().toUpperCase().replace(/[ \-_.]/g, "").replaceAll("/S", "").replaceAll("PS", "");
-  if (!(suffix in MULTIPLIERS)) return { ok: false, error: `Unknown unit “${match[2].trim()}” — try K, M, G or MB/s` };
+  const suffix = rest.trim().toUpperCase().replace(/[ \-_.]/g, "").replaceAll("/S", "").replaceAll("PS", "");
+  if (!(suffix in MULTIPLIERS)) return { ok: false, error: `Unknown unit “${rest.trim()}” — try K, M, G or MB/s` };
   const bps = Math.round(base * MULTIPLIERS[suffix]);
   return { ok: true, bps, label: formatSpeed(bps) };
 }
@@ -242,55 +233,80 @@ export function formatEta(seconds) {
   return `${Math.floor(hours / 24)}d ${hours % 24}h`;
 }
 
+/** "just now", "5m ago", "3h ago", "2d ago". */
+export function timeAgo(unixSeconds, now = Date.now()) {
+  const s = Math.max(0, Math.round(now / 1000 - unixSeconds));
+  if (s < 45) return "just now";
+  if (s < 3600) return `${Math.round(s / 60)}m ago`;
+  if (s < 86400) return `${Math.round(s / 3600)}h ago`;
+  return `${Math.round(s / 86400)}d ago`;
+}
+
 export const pct = (item) => (item.total_bytes ? Math.min(100, (item.completed_bytes / item.total_bytes) * 100) : 0);
 export const pctLabel = (value) => `${value >= 99.95 || value === 0 ? value.toFixed(0) : value.toFixed(1)}%`;
 export const batchLabel = (batch) => (batch == null ? "unassigned" : String(batch));
+/** Badge status: "held" when the batch scheduler (not the user) paused it. */
+export const statusOf = (item) => (item.queue_held ? "held" : item.status);
+
+/** Whether a download matches a lowercase search needle. */
+export function matchesSearch(item, needle) {
+  return !needle || [item.name, item.gid, item.primary_path, item.source_uri, item.info_hash, item.error_message]
+    .some((value) => value && value.toLowerCase().includes(needle));
+}
 export const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 export const DAYS_LONG = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 export const hh = (hour) => `${String(hour).padStart(2, "0")}:00`;
 export const plural = (count, word, many = `${word}s`) => `${count} ${count === 1 ? word : many}`;
 
+/** "" → null, "12" → 12, anything else → undefined (invalid). Batches are 0–9999. */
+export function parseBatch(text) {
+  const value = String(text).trim();
+  if (!value) return null;
+  return /^\d{1,4}$/.test(value) ? Number(value) : undefined;
+}
+
 /* ---------------- hooks ---------------- */
-export function useDebounced(value, delay) {
+function useDebounced(value, delay) {
   const [debounced, setDebounced] = useState(value);
   useEffect(() => {
     const timer = setTimeout(() => setDebounced(value), delay);
     return () => clearTimeout(timer);
-  }, [JSON.stringify(value), delay]);
+  }, [value, delay]);
   return debounced;
 }
 
 /**
- * Live server preview that follows the user's typing. Returns
- * `{ data, loading }`; stale requests are aborted.
+ * Live server preview that follows the user's typing. `fresh` is true once
+ * `data` answers the current payload; stale requests are aborted.
  */
 export function usePreview(type, payload, { delay = 220, enabled = true } = {}) {
   const key = JSON.stringify(payload);
   const debounced = useDebounced(key, delay);
-  const [state, setState] = useState({ data: null, loading: false, key: null });
+  const [result, setResult] = useState({ data: null, key: null, loading: false });
   useEffect(() => {
     if (!enabled) {
-      setState({ data: null, loading: false, key: null });
+      setResult({ data: null, key: null, loading: false });
       return undefined;
     }
     const controller = new AbortController();
-    setState((previous) => ({ ...previous, loading: true }));
+    setResult((previous) => ({ ...previous, loading: true }));
     preview(type, JSON.parse(debounced), controller.signal)
-      .then((data) => setState({ data, loading: false, key: debounced }))
+      .then((data) => setResult({ data, key: debounced, loading: false }))
       .catch((error) => {
-        if (error.name !== "AbortError") setState({ data: null, loading: false, key: debounced });
+        if (error.name !== "AbortError") setResult({ data: null, key: debounced, loading: false });
       });
     return () => controller.abort();
   }, [type, debounced, enabled]);
-  return { data: state.data, loading: state.loading || key !== debounced, fresh: state.key === key };
+  return { data: result.data, loading: result.loading || key !== debounced, fresh: result.key === key };
 }
 
 /**
  * Saves `value` a moment after the user stops changing it, as long as it is
- * valid and differs from what the daemon has. Reports a live status:
+ * valid and differs from what the daemon has. Pass `checking` while a live
+ * validation is still catching up. Status kinds:
  * idle | dirty | invalid | saving | saved | error.
  */
-export function useAutosave({ value, saved, valid = true, save, delay = 650 }) {
+export function useAutosave({ value, saved, valid = true, checking = false, save, delay = 650 }) {
   const [status, setStatus] = useState({ kind: "idle" });
   const latest = useRef(value);
   latest.current = value;
@@ -301,8 +317,8 @@ export function useAutosave({ value, saved, valid = true, save, delay = 650 }) {
       setStatus((previous) => (previous.kind === "saving" || previous.kind === "saved" ? previous : { kind: "idle" }));
       return undefined;
     }
-    if (!valid) {
-      setStatus({ kind: "invalid" });
+    if (checking || !valid) {
+      setStatus({ kind: checking ? "dirty" : "invalid" });
       return undefined;
     }
     setStatus({ kind: "dirty" });
@@ -310,31 +326,31 @@ export function useAutosave({ value, saved, valid = true, save, delay = 650 }) {
       setStatus({ kind: "saving" });
       try {
         await save(latest.current);
-        setStatus({ kind: "saved", at: Date.now() });
+        setStatus({ kind: "saved" });
         setTimeout(() => setStatus((previous) => (previous.kind === "saved" ? { kind: "idle" } : previous)), 1800);
       } catch (error) {
         setStatus({ kind: "error", error: error.message });
       }
     }, delay);
     return () => clearTimeout(timer);
-  }, [valueKey, savedKey, valid]);
+  }, [valueKey, savedKey, valid, checking]);
   return status;
 }
 
-/** A local draft seeded from server data that re-syncs while untouched. */
+/**
+ * A local draft seeded from server data. It follows the server while
+ * untouched, and becomes untouched again once the server catches up.
+ */
 export function useDraft(serverValue) {
   const serverKey = JSON.stringify(serverValue);
   const [draft, setDraft] = useState(serverValue);
   const touched = useRef(false);
   const lastServer = useRef(serverKey);
+  if (touched.current && JSON.stringify(draft) === serverKey) touched.current = false;
   useEffect(() => {
-    if (serverKey !== lastServer.current) {
-      lastServer.current = serverKey;
-      if (!touched.current || JSON.stringify(draft) === serverKey) {
-        setDraft(serverValue);
-        touched.current = false;
-      }
-    }
+    if (serverKey === lastServer.current) return;
+    lastServer.current = serverKey;
+    if (!touched.current) setDraft(serverValue);
   }, [serverKey]);
   const update = useCallback((next) => {
     touched.current = true;
@@ -344,8 +360,6 @@ export function useDraft(serverValue) {
     touched.current = false;
     setDraft(JSON.parse(lastServer.current));
   }, []);
-  // Once saved, the server value catches up; treat the draft as clean again.
-  if (touched.current && JSON.stringify(draft) === serverKey) touched.current = false;
   return [draft, update, reset];
 }
 
@@ -361,17 +375,33 @@ export function useNow(interval = 1000) {
 export function useHotkey(key, handler, deps = []) {
   useEffect(() => {
     const listener = (event) => {
-      const target = event.target;
-      if (target.closest?.("input, textarea, select, [contenteditable]")) return;
-      if (event.metaKey || event.ctrlKey || event.altKey) return;
-      if (event.key === key) {
-        event.preventDefault();
-        handler(event);
-      }
+      if (event.target.closest?.("input, textarea, select, [contenteditable]")) return;
+      if (event.metaKey || event.ctrlKey || event.altKey || event.key !== key) return;
+      event.preventDefault();
+      handler(event);
     };
     addEventListener("keydown", listener);
     return () => removeEventListener("keydown", listener);
   }, deps);
+}
+
+/** A string setting remembered in this browser. */
+export function useLocal(key, fallback) {
+  const storageKey = `ariatui.${key}`;
+  const [value, setValue] = useState(() => {
+    try {
+      return localStorage.getItem(storageKey) ?? fallback;
+    } catch (_) {
+      return fallback;
+    }
+  });
+  const update = useCallback((next) => {
+    try {
+      localStorage.setItem(storageKey, next);
+    } catch (_) {}
+    setValue(next);
+  }, [storageKey]);
+  return [value, update];
 }
 
 export function copyText(text, label = "Copied") {
@@ -402,26 +432,22 @@ const ICONS = {
   trash: "M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2",
   undo: "M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11",
   redo: "m15 14 5-5-5-5m5 5H9.5a5.5 5.5 0 0 0 0 11H13",
-  logout: "M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4m7 14 5-5-5-5m5 5H9",
-  link: "M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7",
   file: "M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7zM14 2v4a2 2 0 0 0 2 2h4",
   clock: "M12 6v6l4 2M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z",
   zap: "M4 14a1 1 0 0 1-.8-1.6l9.9-10.2a.5.5 0 0 1 .9.5l-1.9 6a1 1 0 0 0 .9 1.3h7a1 1 0 0 1 .8 1.6l-9.9 10.2a.5.5 0 0 1-.9-.5l1.9-6a1 1 0 0 0-.9-1.3z",
   turtle: "m12 10 2 4v3a1 1 0 0 0 1 1h2a1 1 0 0 0 1-1v-3a8 8 0 1 0-16 0v3a1 1 0 0 0 1 1h2a1 1 0 0 0 1-1v-3l2-4h4ZM4.8 7.6 3.1 6a2 2 0 0 1 2.8-2.8l1.6 1.7M18 14h2a2 2 0 0 0 2-2V9",
   calendar: "M8 2v4M16 2v4M3 10h18M5 4h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z",
-  infinity: "M12 12c-2-2.7-4-4-6-4a4 4 0 0 0 0 8c2 0 4-1.3 6-4Zm0 0c2 2.7 4 4 6 4a4 4 0 0 0 0-8c-2 0-4 1.3-6 4Z",
   more: "M12 13a1 1 0 1 0 0-2 1 1 0 0 0 0 2zM19 13a1 1 0 1 0 0-2 1 1 0 0 0 0 2zM5 13a1 1 0 1 0 0-2 1 1 0 0 0 0 2z",
   alert: "M12 8v4m0 4h.01M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z",
   ok: "M22 11.1V12a10 10 0 1 1-5.9-9.1M22 4 12 14l-3-3",
   send: "M14.5 21.7a.5.5 0 0 0 .9 0L22 2.7a.5.5 0 0 0-.6-.6L2.3 8.6a.5.5 0 0 0 0 .9l7.9 3.2a2 2 0 0 1 1.1 1.1zM21.9 2.1 11 13",
   layers: "m12.8 2.2 8.6 3.9a1 1 0 0 1 0 1.8l-8.6 3.9a2 2 0 0 1-1.6 0L2.6 7.9a1 1 0 0 1 0-1.8l8.6-3.9a2 2 0 0 1 1.6 0zM2 12l9.2 4.2a2 2 0 0 0 1.6 0L22 12M2 17l9.2 4.2a2 2 0 0 0 1.6 0L22 17",
-  external: "M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6",
   pipette: "m2 22 1-1h3l9-9M3 21v-3l9-9m3-3 3.4-3.4a2.1 2.1 0 1 1 3 3L18 9l.4.4a2.1 2.1 0 1 1-3 3l-3.8-3.8a2.1 2.1 0 1 1 3-3l.4.4z",
   brush: "m9.1 11.1 7.7-7.7a2.1 2.1 0 1 1 3 3l-7.7 7.7M5.6 13.6c-1.7 0-3 1.3-3 3 0 1.3-2.4 1.5-2 2 1.1 1.5 3 2 4.5 2 2.2 0 4-1.8 4-4 0-1.7-1.3-3-3-3",
-  wifi: "M12 20h.01M2 8.8a15 15 0 0 1 20 0M5 12.9a10 10 0 0 1 14 0M8.5 16.4a5 5 0 0 1 7 0",
   wifioff: "M12 20h.01M8.5 16.4a5 5 0 0 1 7 0M2 8.8a15 15 0 0 1 4.2-2.8M19 12.9a10 10 0 0 0-2.4-1.7M2 2l20 20",
-  key: "m15.5 7.5 2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1a1 1 0 0 0 0-1.4L19 4M21 2l-9.6 9.6M7.5 21a5.5 5.5 0 1 0 0-11 5.5 5.5 0 0 0 0 11z",
   globe: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z",
+  monitor: "M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM8 21h8M12 17v4",
+  network: "M9 2h6v6H9zM2 16h6v6H2zM16 16h6v6h-6zM5 16v-4h14v4M12 12V8",
   sparkles: "M9.9 15.5A2 2 0 0 0 8.5 14l-6.1-1.6a.5.5 0 0 1 0-1L8.5 10A2 2 0 0 0 9.9 8.5l1.6-6.1a.5.5 0 0 1 1 0L14 8.5a2 2 0 0 0 1.5 1.5l6.1 1.6a.5.5 0 0 1 0 1L15.5 14a2 2 0 0 0-1.5 1.5l-1.6 6.1a.5.5 0 0 1-1 0z",
   eraser: "m7 21-4.3-4.3a1 1 0 0 1 0-1.4l10-10a1 1 0 0 1 1.4 0l5.6 5.6a1 1 0 0 1 0 1.4L11 21M22 21H7M5 11l9 9",
 };

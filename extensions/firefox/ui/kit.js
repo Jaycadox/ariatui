@@ -1,9 +1,9 @@
 // Small UI kit shared by the dialog and settings page. Mirrors the web UI's
 // components (src/web/ui/components.js) so both look and behave alike.
 import { h } from "../vendor/preact.js";
-import { useEffect, useRef, useState } from "../vendor/hooks.js";
+import { useEffect, useState } from "../vendor/hooks.js";
 import htm from "../vendor/htm.js";
-import { ApiError, pair, requestHostAccess } from "../lib/common.js";
+import { requestHostAccess } from "../lib/common.js";
 
 export const html = htm.bind(h);
 
@@ -24,7 +24,6 @@ const ICONS = {
   alert: "M12 8v4m0 4h.01M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z",
   layers: "m12.8 2.2 8.6 3.9a1 1 0 0 1 0 1.8l-8.6 3.9a2 2 0 0 1-1.6 0L2.6 7.9a1 1 0 0 1 0-1.8l8.6-3.9a2 2 0 0 1 1.6 0zM2 12l9.2 4.2a2 2 0 0 0 1.6 0L22 12M2 17l9.2 4.2a2 2 0 0 0 1.6 0L22 17",
   external: "M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6",
-  key: "m15.5 7.5 2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1a1 1 0 0 0 0-1.4L19 4M21 2l-9.6 9.6M7.5 21a5.5 5.5 0 1 0 0-11 5.5 5.5 0 0 0 0 11z",
   shield: "M20 13c0 5-3.5 7.5-7.7 9a1 1 0 0 1-.7 0C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.2-2.7a1.2 1.2 0 0 1 1.6 0C14.5 3.8 17 5 19 5a1 1 0 0 1 1 1z",
   wifioff: "M12 20h.01M8.5 16.4a5 5 0 0 1 7 0M2 8.8a15 15 0 0 1 4.2-2.8M19 12.9a10 10 0 0 0-2.4-1.7M2 2l20 20",
   settings: "M12.2 2h-.4a2 2 0 0 0-2 2v.2a2 2 0 0 1-1 1.7l-.4.3a2 2 0 0 1-2 0l-.2-.1a2 2 0 0 0-2.7.7l-.2.4a2 2 0 0 0 .7 2.7l.2.1a2 2 0 0 1 1 1.7v.6a2 2 0 0 1-1 1.7l-.2.1a2 2 0 0 0-.7 2.7l.2.4a2 2 0 0 0 2.7.7l.2-.1a2 2 0 0 1 2 0l.4.3a2 2 0 0 1 1 1.7v.2a2 2 0 0 0 2 2h.4a2 2 0 0 0 2-2v-.2a2 2 0 0 1 1-1.7l.4-.3a2 2 0 0 1 2 0l.2.1a2 2 0 0 0 2.7-.7l.2-.4a2 2 0 0 0-.7-2.7l-.2-.1a2 2 0 0 1-1-1.7v-.6a2 2 0 0 1 1-1.7l.2-.1a2 2 0 0 0 .7-2.7l-.2-.4a2 2 0 0 0-2.7-.7l-.2.1a2 2 0 0 1-2 0l-.4-.3a2 2 0 0 1-1-1.7V4a2 2 0 0 0-2-2zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z",
@@ -61,52 +60,23 @@ export function useDebounced(value, delay) {
 
 export const STATUS_TEXT = {
   ok: "Connected",
-  auth: "Not signed in",
+  forbidden: "Not allowed",
   access: "Needs permission",
   unreachable: "Unreachable",
+  server: "Error",
   checking: "Checking…",
 };
 
-export const STATUS_TONE = { ok: "ok", auth: "warn", access: "warn", unreachable: "bad", checking: "" };
+export const STATUS_TONE = { ok: "ok", forbidden: "bad", access: "warn", unreachable: "bad", server: "bad", checking: "" };
 
 /**
- * Fixes whatever stands between the extension and a remote: host permission,
- * pairing, or a stopped daemon. Calls `onResolved` once the remote answers.
+ * Explains whatever stands between the extension and a remote: Firefox's host
+ * permission, AriaTUI's access rules, or a stopped daemon. Calls `onResolved`
+ * when the user has fixed it (or wants to retry).
  */
 export function Connect({ remote, kind, message, onResolved, compact = false }) {
-  const [pin, setPin] = useState(null);
-  const [now, setNow] = useState(Date.now());
   const [error, setError] = useState(null);
-  const controller = useRef(null);
-
-  useEffect(() => () => controller.current?.abort(), []);
-  useEffect(() => {
-    controller.current?.abort();
-    controller.current = null;
-    setPin(null);
-    setError(null);
-  }, [remote.id, kind]);
-  useEffect(() => {
-    if (!pin) return undefined;
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [pin]);
-
-  const startPairing = async () => {
-    controller.current?.abort();
-    const abort = new AbortController();
-    controller.current = abort;
-    setError(null);
-    try {
-      await pair(remote, { onPin: setPin, signal: abort.signal });
-      setPin(null);
-      onResolved();
-    } catch (failure) {
-      if (abort.signal.aborted) return;
-      setPin(null);
-      setError(failure instanceof ApiError ? failure.message : String(failure?.message || failure));
-    }
-  };
+  useEffect(() => setError(null), [remote.id, kind]);
 
   const grant = async () => {
     try {
@@ -115,53 +85,41 @@ export function Connect({ remote, kind, message, onResolved, compact = false }) 
       setError(String(failure?.message || failure));
     }
   };
-
-  const openWebUi = () => browser.tabs.create({ url: `${remote.base_url}/login` });
-
-  if (pin) {
-    const left = Math.max(0, Math.round((pin.expiresAt - now) / 1000));
-    return html`<div class=${`connect ${compact ? "compact" : ""}`}>
-      <div class="connect-title"><${Icon} name="key" /> Pair this browser with ${remote.label}</div>
-      <div class="pin" aria-label=${`Pairing PIN ${pin.pin}`}>${[...pin.pin].map((digit) => html`<span>${digit}</span>`)}</div>
-      <p class="muted center">Enter the PIN in the terminal UI's <strong>Web UI</strong> tab, or run<br /><code>ariatui web pairing approve ${pin.pin}</code></p>
-      <div class="pairing-live"><${LiveDot} tone="warn" pulse /> Waiting for approval <span class="muted tabular">· ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}</span></div>
-      <div class="row center"><button type="button" class="btn btn-ghost btn-sm" onClick=${() => { controller.current?.abort(); setPin(null); }}>Cancel</button></div>
-    </div>`;
-  }
+  const retry = html`<button type="button" class="btn btn-secondary btn-sm" onClick=${onResolved}>Retry</button>`;
 
   const content = {
     access: {
       icon: "shield",
       title: "Allow access",
       body: html`Firefox needs your permission before the extension can talk to <span class="mono">${new URL(remote.base_url).host}</span>.`,
-      primary: html`<button type="button" class="btn btn-primary btn-sm" onClick=${grant}><${Icon} name="shield" /> Allow access</button>`,
+      actions: html`<button type="button" class="btn btn-primary btn-sm" onClick=${grant}><${Icon} name="shield" /> Allow access</button>`,
     },
-    auth: {
-      icon: "key",
-      title: `Sign in to ${remote.label}`,
-      body: "Pair the extension once with a PIN, or sign into the web UI in this browser and the extension will use that session.",
-      primary: html`<button type="button" class="btn btn-primary btn-sm" onClick=${startPairing}><${Icon} name="key" /> Pair with PIN</button>
-        <button type="button" class="btn btn-outline btn-sm" onClick=${openWebUi}><${Icon} name="external" /> Open web UI</button>`,
+    forbidden: {
+      icon: "shield",
+      title: "This device isn't allowed",
+      body: html`${message}<br /><span class="small">Connect over Tailscale, or on the AriaTUI machine add this device's network under
+        <strong>Access → Trusted networks</strong> in the web UI.</span>`,
+      actions: retry,
     },
     unreachable: {
       icon: "wifioff",
       title: `Can't reach ${remote.label}`,
       body: html`Nothing answered at <span class="mono">${remote.base_url}</span>. Check that AriaTUI is running and its web UI is enabled.`,
-      primary: html`<button type="button" class="btn btn-secondary btn-sm" onClick=${onResolved}>Retry</button>`,
+      actions: retry,
     },
     server: {
       icon: "alert",
       title: `${remote.label} returned an error`,
       body: message,
-      primary: html`<button type="button" class="btn btn-secondary btn-sm" onClick=${onResolved}>Retry</button>`,
+      actions: retry,
     },
-  }[kind] || null;
+  }[kind];
   if (!content) return null;
 
   return html`<div class=${`connect ${compact ? "compact" : ""} ${kind}`}>
     <div class="connect-title"><${Icon} name=${content.icon} /> ${content.title}</div>
     <p class="muted">${content.body}</p>
     ${error && html`<p class="error-text">${error}</p>`}
-    <div class="row wrap">${content.primary}</div>
+    <div class="row wrap">${content.actions}</div>
   </div>`;
 }

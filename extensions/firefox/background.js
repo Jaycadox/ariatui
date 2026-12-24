@@ -1,6 +1,4 @@
-import {
-  ApiError, action, getPrefs, getRemote, getRemotes, defaultRemote, preview, rankFilenames,
-} from "./lib/common.js";
+import { getPrefs, getRemote, getRemotes, defaultRemote, preview, rankFilenames, request, settle } from "./lib/common.js";
 
 const MENU_ROOT = "ariatui";
 const MENU_REMOTE = "ariatui:remote:";
@@ -63,18 +61,6 @@ async function buildMenus() {
 }
 
 /* ---------------- sessions ---------------- */
-
-function settle(promise) {
-  return promise.then(
-    (data) => ({ data }),
-    (error) => ({
-      error: {
-        kind: error instanceof ApiError ? error.kind : "server",
-        message: error?.message || String(error),
-      },
-    }),
-  );
-}
 
 /** Starts the lookups a dialog needs, keyed by remote so switching reuses them. */
 function prefetch(session, remote) {
@@ -148,16 +134,13 @@ async function runJob(job) {
   const remote = await getRemote(job.remoteId);
   try {
     if (!remote) throw new Error("That AriaTUI remote no longer exists.");
-    const reply = await action(remote, "add", {
+    const { data } = await request(remote, "add_download", {
       url: job.url,
       filename: job.filename ?? undefined,
       batch: job.batch ?? undefined,
       directory: job.directory ?? undefined,
     });
-    if (reply?.result?.needs_filename) throw new Error("AriaTUI needs a file name for this link.");
-    const name = reply?.result?.queued || job.filename || "Download";
-    const where = job.destinationLabel ? ` → ${job.destinationLabel}` : "";
-    notify(`Queued ${name}`, `${remote.label}${where}`, remote.base_url).catch(reportError);
+    notify(`Queued ${data.name}`, `${remote.label} → ${data.directory}`, remote.base_url).catch(reportError);
   } catch (error) {
     reportError(error);
     const session = createSession({
@@ -173,17 +156,20 @@ async function runJob(job) {
   }
 }
 
-/** Queues straight from the menu with the best guessed name, no dialog. */
+/**
+ * Queues straight from the menu with the best guessed name, no dialog. The
+ * dialog opens instead when the remote needs attention or rejects the link.
+ */
 async function quickSend(remote, fields) {
   const link = await settle(preview(remote, "link", { url: fields.url }));
-  if (link.error && link.error.kind !== "server") {
+  if ((link.error && link.error.kind !== "server") || link.data?.ok === false) {
     const session = createSession({ ...fields, remoteId: remote.id });
     prefetch(session, remote);
     return openDialog(session);
   }
-  const server = link.data || {};
-  const torrent = server.kind === "magnet" || server.kind === "torrent";
-  const [best] = rankFilenames({ url: fields.url, linkText: fields.linkText, server });
+  const resolved = link.data?.resolved;
+  const torrent = resolved?.kind === "magnet" || resolved?.kind === "torrent";
+  const [best] = rankFilenames({ url: fields.url, linkText: fields.linkText, resolved });
   return runJob({
     ...fields,
     remoteId: remote.id,
@@ -244,8 +230,8 @@ browser.runtime.onMessage.addListener((message) => {
         return { link: await lookups.link, directories: await lookups.directories };
       });
     }
-    case "forget": {
-      // A remote's credentials changed; stale lookups would show the old state.
+    case "refresh": {
+      // The remote's access changed; stale lookups would show the old state.
       for (const session of sessions.values()) session.prefetched.delete(message.remoteId);
       return Promise.resolve(true);
     }

@@ -1,30 +1,29 @@
 use std::path::PathBuf;
 
-use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "ariatui",
     version,
-    about = "Download manager TUI and agent-friendly CLI"
+    about = "Download manager: a TUI, a background daemon, and a scriptable CLI"
 )]
 pub struct Cli {
-    #[arg(short, long, global = true, action = ArgAction::SetTrue)]
+    /// Log more detail.
+    #[arg(short, long, global = true)]
     pub verbose: bool,
-    /// Emit machine-readable JSON. Equivalent to --format json.
+    /// Emit machine-readable JSON. Same as --format json.
     #[arg(long, global = true, conflicts_with = "format")]
     pub json: bool,
-    /// Output format. Human output is descriptive; JSON is stable for agents.
+    /// Output format. Defaults to human on a terminal and JSON otherwise.
     #[arg(long, global = true, value_enum)]
     pub format: Option<OutputFormat>,
-    /// Override the daemon Unix socket.
+    /// Use this daemon socket instead of the default.
     #[arg(long, global = true, env = "ARIATUI_SOCKET")]
     pub socket: Option<PathBuf>,
-    /// Daemon request timeout, such as 5s or 2m.
+    /// How long to wait for the daemon, such as 5s or 2m.
     #[arg(long, global = true, default_value = "10s")]
     pub timeout: String,
-    #[arg(long, global = true)]
-    pub request_id: Option<String>,
 
     #[command(subcommand)]
     pub command: Option<Commands>,
@@ -39,39 +38,43 @@ pub enum OutputFormat {
 }
 
 #[derive(Debug, Clone, Subcommand)]
+#[allow(clippy::large_enum_variant)] // parsed once
 pub enum Commands {
+    /// Open the terminal UI (the default).
     Ui,
+    /// Run the daemon in the foreground.
     Daemon,
+    /// Install or control the systemd service.
+    Service {
+        #[command(subcommand)]
+        command: ServiceCommands,
+    },
+    /// Daemon, aria2, and speed status.
     Status {
         #[arg(long)]
         watch: bool,
         #[arg(long, default_value = "1s")]
         interval: String,
     },
+    /// Check that the daemon is reachable and healthy.
     Doctor,
+    /// Describe the CLI for automation.
     Capabilities,
-    /// Stream changed download records. JSONL is recommended for agents.
+    /// Stream download changes as they happen. JSONL suits scripts.
     Events {
-        #[arg(long, default_value = "1s")]
-        interval: String,
-        /// Stop after this many events; omit to follow indefinitely.
+        /// Stop after this many events.
         #[arg(long)]
         count: Option<usize>,
     },
-    /// Execute daemon API requests from a JSON array or stdin (-).
+    /// Run daemon API requests from a JSON array (a file, or - for stdin).
     Batch {
         #[arg(long, default_value = "-")]
         file: PathBuf,
         #[arg(long)]
         stop_on_error: bool,
     },
-    Api {
-        #[command(subcommand)]
-        command: ApiCommands,
-    },
-    Schema {
-        command: Option<String>,
-    },
+    /// Send one raw API request, e.g. '{"method":"get_snapshot"}'.
+    Api { request: String },
     Download {
         #[command(subcommand)]
         command: DownloadCommands,
@@ -108,25 +111,30 @@ pub enum Commands {
         #[command(subcommand)]
         command: WebhookCommands,
     },
-    Config {
-        #[command(subcommand)]
-        command: ConfigCommands,
-    },
-    Service {
-        #[command(subcommand)]
-        command: ServiceCommands,
-    },
 }
 
 #[derive(Debug, Clone, Subcommand)]
-pub enum ApiCommands {
-    /// Send a raw typed request, e.g. '{"method":"get_snapshot"}'.
-    Request { payload: String },
+pub enum ServiceCommands {
+    /// Write the unit file and enable it.
+    Install(ServiceScope),
+    /// Disable and remove the unit file.
+    Uninstall(ServiceScope),
+    Start(ServiceScope),
+    Restart(ServiceScope),
+    Status,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ServiceScope {
+    /// Use a system unit (starts at boot) instead of a user unit.
+    #[arg(long)]
+    pub system: bool,
 }
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum DownloadCommands {
     Add(AddArgs),
+    /// Show what a link resolves to without adding it.
     Resolve {
         url: String,
     },
@@ -136,6 +144,7 @@ pub enum DownloadCommands {
     Pause {
         #[command(flatten)]
         selector: Selector,
+        /// Pause immediately instead of finishing the current piece.
         #[arg(long)]
         force: bool,
     },
@@ -148,33 +157,42 @@ pub enum DownloadCommands {
         #[arg(long)]
         yes: bool,
     },
+    /// Wait until a download reaches one of the given statuses.
     Wait {
         #[command(flatten)]
         selector: Selector,
         #[arg(long, default_value = "complete,error")]
         until: String,
-        #[arg(long, default_value = "1h")]
+        #[arg(long = "wait-timeout", default_value = "1h")]
         wait_timeout: String,
-        #[arg(long, default_value = "1s")]
-        interval: String,
     },
+    /// Move a queued download up (negative) or down the queue.
     Move {
         #[command(flatten)]
         selector: Selector,
         #[arg(long, allow_hyphen_values = true)]
         offset: i32,
     },
-    PauseAll,
-    ResumeAll,
+    /// Put a download in a batch (omit --batch to unassign).
+    Batch {
+        #[command(flatten)]
+        selector: Selector,
+        #[arg(long)]
+        batch: Option<u32>,
+    },
 }
 
 #[derive(Debug, Clone, Args)]
 pub struct AddArgs {
     pub url: String,
+    /// Destination folder (default: the folder rules' choice).
     #[arg(long)]
     pub dir: Option<String>,
+    /// File name (default: the server's suggestion).
     #[arg(long, alias = "filename")]
     pub output_name: Option<String>,
+    #[arg(long)]
+    pub batch: Option<u32>,
     #[arg(long = "header")]
     pub headers: Vec<String>,
     #[arg(long)]
@@ -189,14 +207,15 @@ pub struct AddArgs {
     pub split: Option<u32>,
     #[arg(long)]
     pub max_download_limit: Option<String>,
-    /// Advanced aria2 option in KEY=VALUE form. Repeatable.
+    /// Any other aria2 option as KEY=VALUE. Repeatable.
     #[arg(long = "aria2-option")]
     pub aria2_options: Vec<String>,
     #[arg(long)]
     pub paused: bool,
+    /// Validate and print the request without sending it.
     #[arg(long)]
     pub dry_run: bool,
-    /// Prevent duplicate adds when retrying the same agent operation.
+    /// Retrying with the same key returns the first add instead of a duplicate.
     #[arg(long)]
     pub idempotency_key: Option<String>,
 }
@@ -205,10 +224,9 @@ pub struct AddArgs {
 pub struct ListArgs {
     #[arg(long, value_delimiter = ',')]
     pub status: Vec<String>,
+    /// Case-insensitive substring of the name.
     #[arg(long)]
     pub name: Option<String>,
-    #[arg(long)]
-    pub history: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -216,6 +234,7 @@ pub struct ListArgs {
 pub struct Selector {
     #[arg(long)]
     pub gid: Option<String>,
+    /// Exact download name.
     #[arg(long)]
     pub name: Option<String>,
 }
@@ -223,14 +242,22 @@ pub struct Selector {
 #[derive(Debug, Clone, Subcommand)]
 pub enum QueueCommands {
     List,
-    Move {
-        #[command(flatten)]
-        selector: Selector,
-        #[arg(long, allow_hyphen_values = true)]
-        offset: i32,
-    },
+    /// Pause everything.
     Pause,
+    /// Resume everything.
     Resume,
+    /// Set how many downloads run at once.
+    Slots {
+        slots: u8,
+    },
+    /// Hold a batch until started again (omit the number for unassigned).
+    Hold {
+        batch: Option<u32>,
+    },
+    /// Give a batch the turn now (omit the number for unassigned).
+    Start {
+        batch: Option<u32>,
+    },
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -247,10 +274,17 @@ pub enum HistoryCommands {
 #[derive(Debug, Clone, Subcommand)]
 pub enum SpeedCommands {
     Show,
-    Set { limit: String },
-    Unlimited,
-    Mode { mode: ModeArg },
-    Usual { limit: String },
+    /// Set the manual limit, e.g. 2M or unlimited, and switch to manual mode.
+    Set {
+        limit: String,
+    },
+    Mode {
+        mode: ModeArg,
+    },
+    /// Your connection's usual speed, used for ETA projections.
+    Usual {
+        limit: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -262,7 +296,7 @@ pub enum ModeArg {
 #[derive(Debug, Clone, Subcommand)]
 pub enum ScheduleCommands {
     Show {
-        /// Show one weekday's per-day plan instead of the every-day plan.
+        /// Show one weekday's plan instead of the every-day plan.
         #[arg(long)]
         day: Option<WeekdayArg>,
     },
@@ -270,11 +304,10 @@ pub enum ScheduleCommands {
     Set {
         #[arg(value_delimiter = ',', num_args = 24)]
         limits: Vec<String>,
-        /// Edit one weekday's per-day plan instead of the every-day plan.
         #[arg(long)]
         day: Option<WeekdayArg>,
     },
-    /// Set an hour range (0-23, end exclusive; a wrapped range is allowed).
+    /// Set an hour range (end exclusive; may wrap past midnight).
     SetRange {
         #[arg(long)]
         from: u8,
@@ -282,18 +315,16 @@ pub enum ScheduleCommands {
         to: u8,
         #[arg(long)]
         limit: String,
-        /// Edit one weekday's per-day plan instead of the every-day plan.
         #[arg(long)]
         day: Option<WeekdayArg>,
     },
     Clear {
-        /// Clear one weekday's per-day plan instead of the every-day plan.
         #[arg(long)]
         day: Option<WeekdayArg>,
     },
-    /// Use a separate plan for each weekday (on) or one plan for every day (off).
+    /// Use a separate plan per weekday (on) or one plan for every day (off).
     PerDay { state: OnOffArg },
-    /// Copy one weekday's per-day plan onto other weekdays.
+    /// Copy one weekday's plan onto others.
     Copy {
         #[arg(long)]
         from: WeekdayArg,
@@ -315,8 +346,8 @@ pub enum WeekdayArg {
 
 impl WeekdayArg {
     /// 0 is Monday.
-    pub fn index(self) -> u8 {
-        self as u8
+    pub fn index(self) -> usize {
+        self as usize
     }
 }
 
@@ -326,9 +357,16 @@ pub enum OnOffArg {
     Off,
 }
 
+impl OnOffArg {
+    pub fn on(self) -> bool {
+        self == Self::On
+    }
+}
+
 #[derive(Debug, Clone, Subcommand)]
 pub enum RouteCommands {
     List,
+    /// Show where a file name would be saved.
     Test {
         filename: String,
     },
@@ -337,6 +375,7 @@ pub enum RouteCommands {
         pattern: String,
         #[arg(long)]
         directory: String,
+        /// Insert before this rule index instead of at the end.
         #[arg(long)]
         before: Option<usize>,
     },
@@ -355,6 +394,7 @@ pub enum RouteCommands {
         #[arg(long, allow_hyphen_values = true)]
         offset: i32,
     },
+    /// Where downloads go when no rule matches.
     SetDefault {
         directory: String,
     },
@@ -362,9 +402,8 @@ pub enum RouteCommands {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum TorrentCommands {
+    /// A torrent's files, peers, and pieces.
     Show(Selector),
-    Files(Selector),
-    Peers(Selector),
     Streaming {
         #[command(subcommand)]
         command: StreamingCommands,
@@ -392,6 +431,7 @@ pub enum StreamingModeArg {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum WebCommands {
+    /// Listener, Tailscale, access rules, and recent devices.
     Status,
     Enable,
     Disable,
@@ -400,31 +440,24 @@ pub enum WebCommands {
         bind: Option<String>,
         #[arg(long)]
         port: Option<u16>,
-        #[arg(long)]
-        cookie_days: Option<u32>,
     },
-    Pairing {
-        #[command(subcommand)]
-        command: PairingCommands,
+    /// Let devices on your Tailscale network in (on by default).
+    Tailnet {
+        state: OnOffArg,
     },
-    Session {
-        #[command(subcommand)]
-        command: SessionCommands,
+    /// Let devices in a network in, e.g. 192.168.1.0/24.
+    Trust {
+        network: String,
     },
-}
-
-#[derive(Debug, Clone, Subcommand)]
-pub enum PairingCommands {
-    List,
-    Approve { pin: String },
-}
-
-#[derive(Debug, Clone, Subcommand)]
-pub enum SessionCommands {
-    List,
-    RevokeAll {
-        #[arg(long)]
-        yes: bool,
+    Untrust {
+        network: String,
+    },
+    /// Accept another Host name, e.g. for a reverse proxy.
+    AllowHost {
+        host: String,
+    },
+    DisallowHost {
+        host: String,
     },
 }
 
@@ -448,23 +481,4 @@ pub enum PingModeArg {
     None,
     Everyone,
     SpecificId,
-}
-
-#[derive(Debug, Clone, Subcommand)]
-pub enum ConfigCommands {
-    Show,
-    Validate,
-}
-
-#[derive(Debug, Clone, Subcommand)]
-pub enum ServiceCommands {
-    InstallUser,
-    InstallSystem,
-    UninstallUser,
-    UninstallSystem,
-    StartUser,
-    StartSystem,
-    RestartUser,
-    RestartSystem,
-    Status,
 }

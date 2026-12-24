@@ -1,5 +1,3 @@
-use std::fmt;
-
 use color_eyre::eyre::{Result, bail};
 
 pub fn parse_limit(input: &str) -> Result<Option<u64>> {
@@ -86,26 +84,41 @@ pub fn describe_limit_input(input: &str) -> Result<String> {
     }
 }
 
+/// `MM:SS` or `HH:MM:SS`, `-` when unknown; days past a day.
 pub fn format_eta(seconds: Option<u64>) -> String {
     let Some(seconds) = seconds else {
-        return "--".into();
+        return "-".into();
     };
-    let hours = seconds / 3600;
-    let minutes = (seconds % 3600) / 60;
-    let seconds = seconds % 60;
-    if hours > 0 {
-        format!("{hours:02}:{minutes:02}:{seconds:02}")
-    } else {
-        format!("{minutes:02}:{seconds:02}")
+    let (days, hours) = (seconds / 86_400, (seconds % 86_400) / 3600);
+    let (minutes, seconds) = ((seconds % 3600) / 60, seconds % 60);
+    match (days, hours) {
+        (0, 0) => format!("{minutes:02}:{seconds:02}"),
+        (0, _) => format!("{hours:02}:{minutes:02}:{seconds:02}"),
+        _ => format!("{days}d {hours:02}h"),
     }
 }
 
-pub struct Percentage(pub f64);
-
-impl fmt::Display for Percentage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:.0}%", self.0 * 100.0)
+/// How long ago, coarsely: `just now`, `5m ago`, `3h ago`, `2d ago`.
+pub fn format_ago(seconds: i64) -> String {
+    match seconds.max(0) {
+        0..60 => "just now".into(),
+        s @ 60..3600 => format!("{}m ago", s / 60),
+        s @ 3600..86_400 => format!("{}h ago", s / 3600),
+        s => format!("{}d ago", s / 86_400),
     }
+}
+
+/// `done / total`, treating an unknown (zero) total as not started.
+pub fn fraction(done: u64, total: u64) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        done as f64 / total as f64
+    }
+}
+
+pub fn format_percent(fraction: f64) -> String {
+    format!("{:.0}%", (fraction * 100.0).clamp(0.0, 100.0).floor())
 }
 
 #[cfg(test)]
@@ -134,6 +147,18 @@ mod tests {
         assert_eq!(parse_limit("1.5M").expect("parse"), Some(1572864));
         assert_eq!(parse_limit("0.5 mb/s").expect("parse"), Some(524288));
         assert_eq!(parse_limit("2.25 kbps").expect("parse"), Some(2304));
+    }
+
+    #[test]
+    fn formats_durations_for_display() {
+        assert_eq!(format_eta(None), "-");
+        assert_eq!(format_eta(Some(65)), "01:05");
+        assert_eq!(format_eta(Some(3 * 3600 + 5)), "03:00:05");
+        assert_eq!(format_eta(Some(2 * 86_400 + 7200)), "2d 02h");
+        assert_eq!(format_ago(5), "just now");
+        assert_eq!(format_ago(150), "2m ago");
+        assert_eq!(format_ago(-10), "just now");
+        assert_eq!(format_percent(0.999), "99%", "never shows 100% early");
     }
 
     #[test]

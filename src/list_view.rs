@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use crate::daemon::{DownloadItem, DownloadStatus, QueueBatchTarget};
+use crate::api::{BatchTarget, DownloadItem, DownloadStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CurrentFilter {
@@ -192,7 +192,7 @@ fn matches_search(item: &DownloadItem, search: &str) -> bool {
 fn sort_current(items: &mut Vec<&DownloadItem>, sort: CurrentSort) {
     match sort {
         CurrentSort::Queue => {}
-        CurrentSort::Batch => items.sort_by_key(|item| QueueBatchTarget::of(item.batch)),
+        CurrentSort::Batch => items.sort_by_key(|item| BatchTarget::of(item.batch)),
         CurrentSort::Name => items.sort_by_key(|item| item.name.to_lowercase()),
         CurrentSort::Progress => items.sort_by(|left, right| {
             cmp_u64_desc(left.completed_bytes, right.completed_bytes)

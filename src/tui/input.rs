@@ -1,131 +1,168 @@
+//! A single-line text editor used by every form, the search bar, and the
+//! routing tester.
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
-    buffer::Buffer,
+    Frame,
     layout::Rect,
-    style::{Color, Style},
-    text::Line,
-    widgets::{Block, Paragraph, Widget},
+    style::{Modifier, Style},
+    text::{Line, Span},
 };
 
-#[derive(Debug, Clone, Default)]
-pub struct InputField {
+use super::widgets::DIM;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TextInput {
     value: String,
+    /// Cursor position in characters, not bytes.
     cursor: usize,
-    placeholder: Option<String>,
-    block: Option<Block<'static>>,
 }
 
-impl InputField {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn set_placeholder_text(&mut self, value: &str) {
-        self.placeholder = Some(value.to_string());
-    }
-
-    pub fn insert_str<S: AsRef<str>>(&mut self, value: S) {
-        let value = value.as_ref();
-        let byte_index = self.byte_index();
-        self.value.insert_str(byte_index, value);
-        self.cursor += value.chars().count();
-    }
-
-    pub fn set_block(&mut self, block: Block<'static>) {
-        self.block = Some(block);
+impl TextInput {
+    pub fn new(value: impl Into<String>) -> Self {
+        let value = value.into();
+        let cursor = value.chars().count();
+        Self { value, cursor }
     }
 
     pub fn value(&self) -> &str {
+        &self.value
+    }
+
+    pub fn trimmed(&self) -> &str {
         self.value.trim()
     }
 
-    pub fn input(&mut self, key: KeyEvent) -> bool {
-        match key.code {
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.insert_char(c);
-                true
-            }
-            KeyCode::Backspace => {
-                self.backspace();
-                true
-            }
-            KeyCode::Delete => {
-                self.delete();
-                true
-            }
-            KeyCode::Left => {
-                self.cursor = self.cursor.saturating_sub(1);
-                true
-            }
-            KeyCode::Right => {
-                self.cursor = (self.cursor + 1).min(self.value.chars().count());
-                true
-            }
-            KeyCode::Home => {
-                self.cursor = 0;
-                true
-            }
-            KeyCode::End => {
-                self.cursor = self.value.chars().count();
-                true
-            }
-            _ => false,
+    pub fn insert_str(&mut self, text: &str) {
+        // Pasted text may carry a trailing newline; a single line never wants it.
+        for ch in text.chars().filter(|ch| !ch.is_control()) {
+            self.insert(ch);
         }
     }
 
-    fn insert_char(&mut self, c: char) {
-        let byte_index = self.byte_index();
-        self.value.insert(byte_index, c);
+    fn insert(&mut self, ch: char) {
+        let at = self.byte_index(self.cursor);
+        self.value.insert(at, ch);
         self.cursor += 1;
     }
 
-    fn backspace(&mut self) {
-        if self.cursor == 0 {
-            return;
-        }
-        let end = self.byte_index();
-        self.cursor -= 1;
-        let start = self.byte_index();
-        self.value.replace_range(start..end, "");
-    }
-
-    fn delete(&mut self) {
-        if self.cursor >= self.value.chars().count() {
-            return;
-        }
-        let start = self.byte_index();
-        let end = self
-            .value
-            .char_indices()
-            .nth(self.cursor + 1)
-            .map(|(idx, _)| idx)
-            .unwrap_or(self.value.len());
-        self.value.replace_range(start..end, "");
-    }
-
-    fn byte_index(&self) -> usize {
-        if self.cursor == 0 {
-            return 0;
-        }
+    fn byte_index(&self, chars: usize) -> usize {
         self.value
             .char_indices()
-            .nth(self.cursor)
-            .map(|(idx, _)| idx)
-            .unwrap_or(self.value.len())
+            .nth(chars)
+            .map_or(self.value.len(), |(index, _)| index)
+    }
+
+    fn len(&self) -> usize {
+        self.value.chars().count()
+    }
+
+    /// Remove the characters in `from..to` (character positions).
+    fn remove(&mut self, from: usize, to: usize) {
+        let (start, end) = (self.byte_index(from), self.byte_index(to));
+        self.value.replace_range(start..end, "");
+        self.cursor = from;
+    }
+
+    fn previous_word_start(&self) -> usize {
+        let chars: Vec<char> = self.value.chars().take(self.cursor).collect();
+        let mut index = chars.len();
+        while index > 0 && chars[index - 1].is_whitespace() {
+            index -= 1;
+        }
+        while index > 0 && !chars[index - 1].is_whitespace() {
+            index -= 1;
+        }
+        index
+    }
+
+    /// Apply an editing key. Returns false for keys the input does not use,
+    /// so the caller can treat them as commands.
+    pub fn handle_key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            return false;
+        }
+        match key.code {
+            KeyCode::Char('a') if ctrl => self.cursor = 0,
+            KeyCode::Char('e') if ctrl => self.cursor = self.len(),
+            KeyCode::Char('u') if ctrl => self.remove(0, self.cursor),
+            KeyCode::Char('k') if ctrl => self.remove(self.cursor, self.len()),
+            KeyCode::Char('w') if ctrl => self.remove(self.previous_word_start(), self.cursor),
+            KeyCode::Char(ch) if !ctrl => self.insert(ch),
+            KeyCode::Backspace if self.cursor > 0 => self.remove(self.cursor - 1, self.cursor),
+            KeyCode::Delete if self.cursor < self.len() => {
+                self.remove(self.cursor, self.cursor + 1)
+            }
+            KeyCode::Backspace | KeyCode::Delete => {}
+            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Right => self.cursor = (self.cursor + 1).min(self.len()),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.len(),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Draw the value on one row, scrolled so the cursor stays visible, and
+    /// place the terminal cursor when focused.
+    pub fn render(&self, frame: &mut Frame<'_>, area: Rect, focused: bool, placeholder: &str) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let width = usize::from(area.width);
+        let line = if self.value.is_empty() {
+            Line::from(Span::styled(
+                placeholder.to_string(),
+                DIM.add_modifier(Modifier::ITALIC),
+            ))
+        } else {
+            let skip = (self.cursor + 1).saturating_sub(width);
+            Line::from(
+                self.value
+                    .chars()
+                    .skip(skip)
+                    .take(width)
+                    .collect::<String>(),
+            )
+        };
+        frame.render_widget(line.style(Style::default()), area);
+        if focused {
+            let column = self.cursor.min(width.saturating_sub(1));
+            frame.set_cursor_position((area.x + column as u16, area.y));
+        }
     }
 }
 
-impl Widget for &InputField {
-    fn render(self, area: Rect, buf: &mut Buffer) {
-        let block = self.block.clone().unwrap_or_default();
-        let paragraph = if self.value.is_empty() {
-            let placeholder = self.placeholder.clone().unwrap_or_default();
-            Paragraph::new(Line::from(placeholder))
-                .style(Style::default().fg(Color::DarkGray))
-                .block(block)
-        } else {
-            Paragraph::new(Line::from(self.value.as_str())).block(block)
-        };
-        paragraph.render(area, buf);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(input: &mut TextInput, code: KeyCode) {
+        input.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn edits_at_the_cursor_with_multibyte_text() {
+        let mut input = TextInput::new("naïve");
+        press(&mut input, KeyCode::Left);
+        press(&mut input, KeyCode::Left);
+        press(&mut input, KeyCode::Backspace);
+        assert_eq!(input.value(), "nave");
+        press(&mut input, KeyCode::Char('i'));
+        assert_eq!(input.value(), "naive");
+        press(&mut input, KeyCode::Home);
+        press(&mut input, KeyCode::Delete);
+        assert_eq!(input.value(), "aive");
+    }
+
+    #[test]
+    fn ctrl_w_deletes_the_previous_word_and_paste_drops_newlines() {
+        let mut input = TextInput::new("hello big world");
+        input.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(input.value(), "hello big ");
+        input.insert_str("there\n");
+        assert_eq!(input.value(), "hello big there");
+        assert!(!input.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
     }
 }

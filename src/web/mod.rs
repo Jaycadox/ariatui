@@ -1,458 +1,258 @@
-pub mod server;
-pub mod ui;
+//! The optional web UI and its JSON API.
+
+pub mod access;
+mod app;
+mod qbt;
+mod tailscale;
 
 use std::{
-    net::IpAddr,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    collections::BTreeMap,
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use color_eyre::eyre::{Result, bail, eyre};
-use hmac::{Hmac, Mac};
-use rand::{RngExt, distr::Alphanumeric};
-use sha2::Sha256;
-use tokio::{net::TcpListener, sync::oneshot};
-use tracing::{error, info, warn};
+use axum::{Router, middleware};
+use color_eyre::eyre::{Result, bail};
+use tokio::{net::TcpListener, sync::oneshot, sync::watch, task::JoinHandle};
+use tracing::{info, warn};
 
-use crate::daemon::{
-    DaemonState, SharedDaemonState,
-    snapshot::{WebUiSnapshot, WebUiStatus},
+use crate::{
+    api::{ApiError, TailscaleStatus, WebClient, WebUiStatus},
+    daemon::DaemonHandle,
 };
 
-pub const AUTH_COOKIE_NAME: &str = "ariatui_auth";
-pub const PAIR_COOKIE_NAME: &str = "ariatui_pair";
-pub const PAIRING_TTL_SECS: u64 = 300;
-const SESSION_COOKIE_VERSION: &str = "v1";
-type HmacSha256 = Hmac<Sha256>;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DesiredWebConfig {
-    enabled: bool,
-    bind_address: String,
-    port: u16,
-    cookie_days: u32,
+/// What the web server reports back into the daemon snapshot.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WebRuntime {
+    pub status: WebUiStatus,
+    pub url: String,
+    pub last_error: Option<String>,
+    pub tailscale: TailscaleStatus,
+    pub recent_clients: Vec<WebClient>,
 }
 
-struct ActiveWebServer {
-    config: DesiredWebConfig,
-    shutdown: oneshot::Sender<()>,
-    task: tokio::task::JoinHandle<Result<()>>,
+/// State shared by every route handler.
+#[derive(Clone)]
+pub struct WebState {
+    handle: DaemonHandle,
+    /// qBittorrent API categories; clients recreate them on connect.
+    categories: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
 pub fn validate_bind_address(input: &str) -> Result<IpAddr> {
-    input
-        .trim()
-        .parse::<IpAddr>()
-        .map_err(|_| color_eyre::eyre::eyre!("bind address must be a valid IPv4 or IPv6 address"))
-}
-
-pub fn validate_cookie_days(days: u32) -> Result<()> {
-    if (1..=365).contains(&days) {
-        Ok(())
-    } else {
-        bail!("cookie lifetime must be between 1 and 365 days")
+    match input.trim().parse() {
+        Ok(ip) => Ok(ip),
+        Err(_) => bail!(ApiError::invalid(
+            "bind address must be an IP address such as 0.0.0.0, 127.0.0.1, or ::"
+        )),
     }
 }
 
-pub fn format_listener_url(bind_address: &str, port: u16) -> String {
-    let host = if bind_address.contains(':') && !bind_address.starts_with('[') {
-        format!("[{bind_address}]")
-    } else {
-        bind_address.to_string()
+/// The URL a browser on this machine should open.
+pub fn local_url(bind: IpAddr, port: u16) -> String {
+    let host = match bind {
+        ip if ip.is_unspecified() => "127.0.0.1".to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+        IpAddr::V4(ip) => ip.to_string(),
     };
     format!("http://{host}:{port}")
 }
 
-pub fn generate_login_token() -> String {
-    rand::rng()
-        .sample_iter(Alphanumeric)
-        .take(32)
-        .map(char::from)
-        .collect()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Listen {
+    bind: IpAddr,
+    port: u16,
 }
 
-pub fn generate_pair_request_id() -> String {
-    generate_login_token()
+struct Server {
+    listen: Listen,
+    shutdown: oneshot::Sender<()>,
+    task: JoinHandle<std::io::Result<()>>,
 }
 
-pub fn generate_pair_pin() -> String {
-    format!("{:04}", rand::random::<u16>() % 10_000)
-}
-
-pub async fn auth_summary(state: &DaemonState) -> (Vec<String>, usize) {
-    cleanup_expired_auth(state).await;
-    let pending_pair_pins = state
-        .web_pairings
-        .lock()
-        .await
-        .values()
-        .filter(|pairing| pairing.approved_session_token.is_none())
-        .map(|pairing| pairing.pin.clone())
-        .collect::<Vec<_>>();
-    let active_session_count = state.web_sessions.lock().await.len();
-    (pending_pair_pins, active_session_count)
-}
-
-pub async fn cleanup_expired_auth(state: &DaemonState) {
-    let now = std::time::Instant::now();
-    state
-        .web_pairings
-        .lock()
-        .await
-        .retain(|_, pairing| pairing.expires_at > now);
-    state
-        .web_sessions
-        .lock()
-        .await
-        .retain(|_, expiry| *expiry > now);
-    state
-        .web_revoked_sessions
-        .lock()
-        .await
-        .retain(|_, expiry| *expiry > now);
-}
-
-pub async fn create_or_get_pairing(
-    state: &DaemonState,
-    existing_request_id: Option<&str>,
-) -> Result<(String, String)> {
-    cleanup_expired_auth(state).await;
-    let mut pairings = state.web_pairings.lock().await;
-    if let Some(request_id) = existing_request_id
-        && let Some(pairing) = pairings.get(request_id)
-    {
-        return Ok((request_id.to_string(), pairing.pin.clone()));
-    }
-
-    let pin = loop {
-        let candidate = generate_pair_pin();
-        if !pairings.values().any(|pairing| pairing.pin == candidate) {
-            break candidate;
+impl Server {
+    async fn stop(self) {
+        let _ = self.shutdown.send(());
+        if tokio::time::timeout(Duration::from_secs(3), self.task)
+            .await
+            .is_err()
+        {
+            warn!("web server did not stop in time");
         }
+    }
+}
+
+/// Keep the web server matching the settings: start, stop, or rebind it as
+/// they change, and retry a failed bind every few seconds.
+pub async fn supervise(handle: DaemonHandle, runtime: watch::Sender<WebRuntime>) -> Result<()> {
+    let runtime = Arc::new(runtime);
+    let gate = access::Gate::new(handle.clone(), runtime.clone());
+    let state = WebState {
+        handle: handle.clone(),
+        categories: Arc::default(),
     };
-    let request_id = generate_pair_request_id();
-    pairings.insert(
-        request_id.clone(),
-        crate::daemon::reconcile::WebPairing {
-            pin: pin.clone(),
-            expires_at: std::time::Instant::now() + Duration::from_secs(PAIRING_TTL_SECS),
-            approved_session_token: None,
-        },
-    );
-    Ok((request_id, pin))
-}
+    let mut snapshots = handle.subscribe();
+    let mut server: Option<Server> = None;
+    let mut failed: Option<Listen> = None;
+    let mut retry = tokio::time::interval(Duration::from_secs(5));
+    let mut tailscale_poll = tokio::time::interval(Duration::from_secs(30));
+    let mut polled_for: Option<Option<Listen>> = None;
 
-pub async fn pairing_status(state: &DaemonState, request_id: &str) -> Result<PairingStatus> {
-    cleanup_expired_auth(state).await;
-    let pairings = state.web_pairings.lock().await;
-    let Some(pairing) = pairings.get(request_id) else {
-        return Ok(PairingStatus::Expired);
-    };
-    if let Some(token) = pairing.approved_session_token.clone() {
-        return Ok(PairingStatus::Approved { auth_token: token });
-    }
-    Ok(PairingStatus::Pending)
-}
-
-pub async fn approve_pairing_pin(state: &DaemonState, pin: &str) -> Result<()> {
-    cleanup_expired_auth(state).await;
-    let pin = pin.trim();
-    if pin.len() != 4 || !pin.chars().all(|ch| ch.is_ascii_digit()) {
-        return Err(eyre!("pin must be exactly 4 digits"));
-    }
-    let persisted = state.app.state.read().await.clone();
-    let expires_at = std::time::Instant::now()
-        + Duration::from_secs(persisted.web_ui_cookie_days as u64 * 86_400);
-    let session_token = issue_session_cookie_value(state, persisted.web_ui_cookie_days).await?;
-    let mut pairings = state.web_pairings.lock().await;
-    let Some(pairing) = pairings
-        .values_mut()
-        .find(|pairing| pairing.pin == pin && pairing.approved_session_token.is_none())
-    else {
-        return Err(eyre!("no pending browser pairing matches pin {pin}"));
-    };
-    pairing.approved_session_token = Some(session_token.clone());
-    drop(pairings);
-    state
-        .web_sessions
-        .lock()
-        .await
-        .insert(session_token, expires_at);
-    Ok(())
-}
-
-pub async fn session_is_valid(state: &DaemonState, token: &str) -> bool {
-    cleanup_expired_auth(state).await;
-    if state.web_revoked_sessions.lock().await.contains_key(token) {
-        return false;
-    }
-    if verify_session_cookie_value(state, token).await {
-        return true;
-    }
-    state.web_sessions.lock().await.contains_key(token)
-}
-
-pub async fn remove_session(state: &DaemonState, token: &str) {
-    state.web_sessions.lock().await.remove(token);
-}
-
-pub async fn revoke_session(state: &DaemonState, token: &str) {
-    cleanup_expired_auth(state).await;
-    remove_session(state, token).await;
-    let Some(expires_at) = token_expiry_instant(token) else {
-        return;
-    };
-    state
-        .web_revoked_sessions
-        .lock()
-        .await
-        .insert(token.to_string(), expires_at);
-}
-
-pub async fn ensure_session_secret(state: &DaemonState) -> Result<String> {
-    let mut persisted = state.app.state.write().await;
-    if persisted.web_ui_session_secret.trim().is_empty() {
-        persisted.web_ui_session_secret = generate_login_token();
-        persisted.save(&state.app.paths.state_file)?;
-    }
-    Ok(persisted.web_ui_session_secret.clone())
-}
-
-pub async fn issue_session_cookie_value(state: &DaemonState, cookie_days: u32) -> Result<String> {
-    let secret = ensure_session_secret(state).await?;
-    let expires_at = SystemTime::now()
-        .checked_add(Duration::from_secs(cookie_days as u64 * 86_400))
-        .ok_or_else(|| eyre!("failed to calculate session expiry"))?
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| eyre!("system clock is before unix epoch"))?
-        .as_secs();
-    let nonce = generate_pair_request_id();
-    let payload = format!("{SESSION_COOKIE_VERSION}.{expires_at}.{nonce}");
-    let signature = sign_session_payload(&secret, &payload)?;
-    Ok(format!("{payload}.{signature}"))
-}
-
-pub async fn verify_session_cookie_value(state: &DaemonState, token: &str) -> bool {
-    let secret = {
-        let persisted = state.app.state.read().await;
-        persisted.web_ui_session_secret.clone()
-    };
-    if secret.trim().is_empty() {
-        return false;
-    }
-    verify_session_cookie_value_with_secret(&secret, token)
-}
-
-fn sign_session_payload(secret: &str, payload: &str) -> Result<String> {
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
-        .map_err(|_| eyre!("invalid session secret"))?;
-    mac.update(payload.as_bytes());
-    Ok(URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
-}
-
-fn verify_session_cookie_value_with_secret(secret: &str, token: &str) -> bool {
-    let Some(parsed) = parse_session_token(token) else {
-        return false;
-    };
-    if parsed.version != SESSION_COOKIE_VERSION {
-        return false;
-    }
-    if parsed.expiry_unix <= current_unix_secs().unwrap_or_default() {
-        return false;
-    }
-    let Ok(signature_bytes) = URL_SAFE_NO_PAD.decode(parsed.signature.as_bytes()) else {
-        return false;
-    };
-    let Ok(mut mac) = HmacSha256::new_from_slice(secret.as_bytes()) else {
-        return false;
-    };
-    mac.update(parsed.payload.as_bytes());
-    mac.verify_slice(&signature_bytes).is_ok()
-}
-
-pub fn token_expiry_instant(token: &str) -> Option<std::time::Instant> {
-    let parsed = parse_session_token(token)?;
-    let now_unix = current_unix_secs()?;
-    if parsed.expiry_unix <= now_unix {
-        return None;
-    }
-    Some(std::time::Instant::now() + Duration::from_secs(parsed.expiry_unix - now_unix))
-}
-
-pub fn token_expires_in_secs(token: &str) -> Option<u64> {
-    let parsed = parse_session_token(token)?;
-    let now_unix = current_unix_secs()?;
-    parsed.expiry_unix.checked_sub(now_unix)
-}
-
-fn current_unix_secs() -> Option<u64> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|duration| duration.as_secs())
-}
-
-struct ParsedSessionToken<'a> {
-    version: &'a str,
-    expiry_unix: u64,
-    payload: String,
-    signature: &'a str,
-}
-
-fn parse_session_token(token: &str) -> Option<ParsedSessionToken<'_>> {
-    let mut parts = token.split('.');
-    let version = parts.next()?;
-    let expiry = parts.next()?;
-    let nonce = parts.next()?;
-    let signature = parts.next()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    let expiry_unix = expiry.parse::<u64>().ok()?;
-    Some(ParsedSessionToken {
-        version,
-        expiry_unix,
-        payload: format!("{version}.{expiry}.{nonce}"),
-        signature,
-    })
-}
-
-#[derive(Debug, Clone)]
-pub enum PairingStatus {
-    Pending,
-    Approved { auth_token: String },
-    Expired,
-}
-
-pub async fn supervise(state: SharedDaemonState) -> Result<()> {
-    let mut active: Option<ActiveWebServer> = None;
     loop {
         let desired = {
-            let persisted = state.app.state.read().await;
-            DesiredWebConfig {
-                enabled: persisted.web_ui_enabled,
-                bind_address: persisted.web_ui_bind_address.clone(),
-                port: persisted.web_ui_port,
-                cookie_days: persisted.web_ui_cookie_days,
+            let snapshot = snapshots.borrow_and_update();
+            let web = &snapshot.web_ui;
+            match (web.enabled, validate_bind_address(&web.bind_address)) {
+                (true, Ok(bind)) => Some(Listen {
+                    bind,
+                    port: web.port,
+                }),
+                _ => None,
             }
         };
 
-        if let Some(current) = active.take() {
-            let mut keep = Some(current);
-            let should_restart = keep.as_ref().is_some_and(|server| {
-                !desired.enabled || server.config != desired || server.task.is_finished()
-            });
-            if should_restart && let Some(server) = keep.take() {
-                let _ = server.shutdown.send(());
-                if server.task.is_finished() {
-                    match server.task.await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(error)) => {
-                            warn!("web server exited: {error}");
-                        }
-                        Err(error) => {
-                            warn!("web server task join failed: {error}");
-                        }
+        if let Some(running) = server.take() {
+            if running.task.is_finished() || Some(running.listen) != desired {
+                running.stop().await;
+            } else {
+                server = Some(running);
+            }
+        }
+        if failed != desired {
+            failed = None;
+        }
+
+        match desired {
+            None => update(&runtime, |r| {
+                r.status = WebUiStatus::Disabled;
+                r.url.clear();
+                r.last_error = None;
+            }),
+            Some(listen) if server.is_none() && failed.is_none() => {
+                match start(listen, &gate, &state).await {
+                    Ok(started) => {
+                        info!(
+                            "web UI listening on {}",
+                            SocketAddr::new(listen.bind, listen.port)
+                        );
+                        update(&runtime, |r| {
+                            r.status = WebUiStatus::Listening;
+                            r.url = local_url(listen.bind, listen.port);
+                            r.last_error = None;
+                        });
+                        server = Some(started);
                     }
-                } else {
-                    server.task.abort();
+                    Err(error) => {
+                        warn!("failed to start the web UI: {error}");
+                        failed = Some(listen);
+                        update(&runtime, |r| {
+                            r.status = WebUiStatus::Failed;
+                            r.url = local_url(listen.bind, listen.port);
+                            r.last_error = Some(error.to_string());
+                        });
+                    }
                 }
             }
-            active = keep;
+            Some(_) => {}
         }
 
-        if desired.enabled && active.is_none() {
-            match start_server(state.clone(), desired.clone()).await {
-                Ok(server) => {
-                    info!(
-                        "web ui listening on {}",
-                        format_listener_url(&desired.bind_address, desired.port)
-                    );
-                    set_web_snapshot(
-                        state.as_ref(),
-                        WebUiStatus::Listening,
-                        None,
-                        Some(format_listener_url(&desired.bind_address, desired.port)),
-                    )
-                    .await;
-                    active = Some(server);
-                }
-                Err(error) => {
-                    error!("failed to start web ui: {error}");
-                    set_web_snapshot(
-                        state.as_ref(),
-                        WebUiStatus::Failed,
-                        Some(error.to_string()),
-                        Some(format_listener_url(&desired.bind_address, desired.port)),
-                    )
-                    .await;
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
+        // The tailnet URL depends on the listener, so refresh it right away
+        // when the listener changes rather than on the next poll.
+        if polled_for != Some(desired) {
+            tailscale_poll.reset_immediately();
+        }
+        tokio::select! {
+            changed = snapshots.changed() => if changed.is_err() { return Ok(()) },
+            _ = retry.tick(), if failed.is_some() => failed = None,
+            _ = tailscale_poll.tick() => {
+                polled_for = Some(desired);
+                let status = tailscale_status(desired).await;
+                update(&runtime, |r| r.tailscale = status);
             }
-        } else if !desired.enabled {
-            set_web_snapshot(state.as_ref(), WebUiStatus::Disabled, None, None).await;
         }
-
-        tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
 
-async fn start_server(
-    state: SharedDaemonState,
-    config: DesiredWebConfig,
-) -> Result<ActiveWebServer> {
-    validate_bind_address(&config.bind_address)?;
-    validate_cookie_days(config.cookie_days)?;
-    if config.port == 0 {
-        bail!("web ui port must be between 1 and 65535");
-    }
-    set_web_snapshot(
-        state.as_ref(),
-        WebUiStatus::Starting,
-        None,
-        Some(format_listener_url(&config.bind_address, config.port)),
-    )
-    .await;
-
-    let listener = TcpListener::bind((config.bind_address.parse::<IpAddr>()?, config.port)).await?;
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let app = server::router(state);
-    let task = tokio::spawn(async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async {
-                let _ = shutdown_rx.await;
-            })
-            .await?;
-        Ok(())
+fn update(runtime: &watch::Sender<WebRuntime>, change: impl FnOnce(&mut WebRuntime)) {
+    runtime.send_if_modified(|current| {
+        let before = current.clone();
+        change(current);
+        *current != before
     });
+}
 
-    Ok(ActiveWebServer {
-        config,
-        shutdown: shutdown_tx,
+async fn start(listen: Listen, gate: &access::Gate, state: &WebState) -> std::io::Result<Server> {
+    let listener = TcpListener::bind((listen.bind, listen.port)).await?;
+    let app = router(gate.clone(), state.clone());
+    let (shutdown, stopped) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = stopped.await;
+        })
+        .await
+    });
+    Ok(Server {
+        listen,
+        shutdown,
         task,
     })
 }
 
-pub async fn set_web_snapshot(
-    state: &crate::daemon::DaemonState,
-    status: WebUiStatus,
-    last_error: Option<String>,
-    url_override: Option<String>,
-) {
-    let persisted = state.app.state.read().await.clone();
-    let mut snapshot = state.snapshot.write().await;
-    snapshot.web_ui = WebUiSnapshot {
-        enabled: persisted.web_ui_enabled,
-        bind_address: persisted.web_ui_bind_address.clone(),
-        port: persisted.web_ui_port,
-        cookie_days: persisted.web_ui_cookie_days,
-        status,
-        url: url_override.unwrap_or_else(|| {
-            format_listener_url(&persisted.web_ui_bind_address, persisted.web_ui_port)
-        }),
-        auth_configured: true,
-        pending_pair_pins: Vec::new(),
-        active_session_count: 0,
-        last_error,
-    };
+fn router(gate: access::Gate, state: WebState) -> Router {
+    app::routes()
+        .merge(qbt::routes())
+        .with_state(state)
+        .layer(middleware::from_fn_with_state(gate, access::guard))
+}
+
+async fn tailscale_status(listen: Option<Listen>) -> TailscaleStatus {
+    match tailscale::self_status().await {
+        Ok(status) => {
+            let running = status.backend_state == "Running";
+            // Tailnet devices can only reach a listener bound to every
+            // interface or to one of this machine's tailnet addresses.
+            let reachable = listen
+                .filter(|listen| listen.bind.is_unspecified() || status.ips.contains(&listen.bind));
+            let url = match (running, reachable, &status.dns_name) {
+                (true, Some(listen), Some(name)) => Some(format!("http://{name}:{}", listen.port)),
+                _ => None,
+            };
+            TailscaleStatus {
+                running,
+                state: status.backend_state,
+                dns_name: status.dns_name,
+                ips: status.ips.iter().map(IpAddr::to_string).collect(),
+                url,
+            }
+        }
+        Err(error) => TailscaleStatus {
+            running: false,
+            state: format!("{error:#}"),
+            ..Default::default()
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_urls_are_clickable() {
+        assert_eq!(
+            local_url("0.0.0.0".parse().unwrap(), 39123),
+            "http://127.0.0.1:39123"
+        );
+        assert_eq!(local_url("::1".parse().unwrap(), 80), "http://[::1]:80");
+        assert_eq!(
+            local_url("100.1.2.3".parse().unwrap(), 1),
+            "http://100.1.2.3:1"
+        );
+        assert!(validate_bind_address("localhost").is_err());
+    }
 }

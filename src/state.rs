@@ -1,19 +1,143 @@
-use std::{fs, path::Path};
+//! `state.toml`: the settings people change at runtime.
+//!
+//! The file format predates this module and must keep loading: limits are
+//! stored as strings like `"256K"` or `"unlimited"`, and fields that no longer
+//! exist (the old PIN-pairing web settings) are ignored.
+
+use std::{fmt, path::Path};
 
 use color_eyre::eyre::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::{
-    paths::AppPaths,
-    routing::{DownloadRoutingRule, validate_rules},
-    units,
-    web::{validate_bind_address, validate_cookie_days},
-    webhook::{WebhookPingMode, validate_discord_webhook_url, validate_ping_id},
+    api::{ApiError, SettingsPatch},
+    persist,
+    routing::{self, RoutingRule},
+    units, web,
+    webhook::{self, PingMode},
 };
+
+pub const MIN_QUEUE_SLOTS: u8 = 1;
+pub const MAX_QUEUE_SLOTS: u8 = 16;
+pub const DEFAULT_QUEUE_SLOTS: u8 = 3;
+pub const MAX_QUEUE_BATCH: u32 = 9_999;
+pub const DEFAULT_WEB_PORT: u16 = 39123;
+
+/* ------------------------------------------------------------------------ */
+/* Speed limits                                                             */
+/* ------------------------------------------------------------------------ */
+
+/// A bandwidth cap in bytes per second; `None` is unlimited.
+///
+/// Serialized as the canonical text form (`"256K"`, `"unlimited"`), and
+/// parsed from text, a plain byte count, or `null` (unlimited).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Limit(Option<u64>);
+
+impl Limit {
+    pub const UNLIMITED: Self = Self(None);
+
+    #[cfg(test)]
+    pub fn bytes(bps: u64) -> Self {
+        Self(Some(bps))
+    }
+
+    pub fn from_bps(bps: Option<u64>) -> Self {
+        Self(bps)
+    }
+
+    pub fn bps(self) -> Option<u64> {
+        self.0
+    }
+
+    pub fn parse(input: &str) -> Result<Self> {
+        units::parse_limit(input).map(Self)
+    }
+}
+
+impl fmt::Display for Limit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&units::format_limit(self.0))
+    }
+}
+
+impl Serialize for Limit {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Limit {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct LimitVisitor;
+
+        impl<'de> de::Visitor<'de> for LimitVisitor {
+            type Value = Limit;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a speed like \"256K\", a byte count, \"unlimited\", or null")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Limit, E> {
+                Limit::parse(value).map_err(|error| E::custom(format!("{error}")))
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Limit, E> {
+                Ok(Limit(Some(value)))
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Limit, E> {
+                u64::try_from(value)
+                    .map(|value| Limit(Some(value)))
+                    .map_err(|_| E::custom("speed limit cannot be negative"))
+            }
+
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Limit, E> {
+                if value.is_finite() && value >= 0.0 {
+                    Ok(Limit(Some(value.round() as u64)))
+                } else {
+                    Err(E::custom("speed limit must be a positive number"))
+                }
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Limit, E> {
+                Ok(Limit::UNLIMITED)
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Limit, E> {
+                Ok(Limit::UNLIMITED)
+            }
+
+            fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Limit, D::Error> {
+                Limit::deserialize(d)
+            }
+        }
+
+        deserializer.deserialize_any(LimitVisitor)
+    }
+}
+
+/// Hourly limits for one day.
+pub type DayPlan = [Limit; 24];
+
+/// Hourly limits as bytes per second, the form the snapshot and ETA use.
+pub fn day_bps(day: &DayPlan) -> Vec<Option<u64>> {
+    day.iter().map(|limit| limit.bps()).collect()
+}
+
+fn day_from(limits: &[Limit]) -> Result<DayPlan> {
+    limits
+        .try_into()
+        .map_err(|_| ApiError::invalid("a schedule day needs exactly 24 hourly limits").into())
+}
+
+/* ------------------------------------------------------------------------ */
+/* Enums                                                                    */
+/* ------------------------------------------------------------------------ */
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
-pub enum ManualOrScheduled {
+pub enum SpeedMode {
     #[default]
     Manual,
     Scheduled,
@@ -21,16 +145,12 @@ pub enum ManualOrScheduled {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
-pub enum CancelBehaviorPreference {
+pub enum CancelBehavior {
     #[default]
     Ask,
     KeepPartials,
     DeletePartials,
 }
-
-pub const MIN_QUEUE_SLOTS: u8 = 1;
-pub const MAX_QUEUE_SLOTS: u8 = 16;
-pub const MAX_QUEUE_BATCH: u32 = 9_999;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -41,58 +161,63 @@ pub enum TorrentStreamingMode {
     StartAndEndFirst,
 }
 
+/* ------------------------------------------------------------------------ */
+/* Settings                                                                 */
+/* ------------------------------------------------------------------------ */
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
-pub struct PersistedState {
-    pub mode: ManualOrScheduled,
-    pub manual_limit: String,
-    pub usual_internet_speed: String,
-    pub remembered_cancel_behavior: CancelBehaviorPreference,
-    pub schedule: Vec<String>,
+pub struct Settings {
+    pub mode: SpeedMode,
+    pub manual_limit: Limit,
+    pub usual_internet_speed: Limit,
+    pub remembered_cancel_behavior: CancelBehavior,
+    /// The every-day plan.
+    pub schedule: DayPlan,
     /// When true, `weekly_schedule` (Monday first) replaces `schedule`.
     pub schedule_per_day: bool,
-    /// Either empty (never configured) or seven days of 24 hourly limits.
-    pub weekly_schedule: Vec<Vec<String>>,
+    /// Empty until first configured, then seven days.
+    pub weekly_schedule: Vec<DayPlan>,
     pub queue_slots: u8,
     pub default_download_dir: String,
-    pub download_rules: Vec<DownloadRoutingRule>,
+    /// Regex rules, first match wins; the default folder catches the rest.
+    pub download_rules: Vec<RoutingRule>,
     pub discord_webhook_url: String,
-    pub webhook_ping_mode: WebhookPingMode,
+    pub webhook_ping_mode: PingMode,
     pub webhook_ping_id: String,
     pub web_ui_enabled: bool,
     pub web_ui_bind_address: String,
     pub web_ui_port: u16,
-    pub web_ui_cookie_days: u32,
-    pub web_ui_session_secret: String,
+    pub web_ui_allow_tailnet: bool,
+    pub web_ui_trusted_networks: Vec<String>,
+    pub web_ui_allowed_hosts: Vec<String>,
     pub torrent_streaming_mode: TorrentStreamingMode,
     pub torrent_head_size_mib: u32,
     pub torrent_tail_size_mib: u32,
 }
 
-impl Default for PersistedState {
+impl Default for Settings {
     fn default() -> Self {
         Self {
-            mode: ManualOrScheduled::Manual,
-            manual_limit: "unlimited".into(),
-            usual_internet_speed: "unlimited".into(),
-            remembered_cancel_behavior: CancelBehaviorPreference::Ask,
-            schedule: vec!["unlimited".into(); 24],
+            mode: SpeedMode::Manual,
+            manual_limit: Limit::UNLIMITED,
+            usual_internet_speed: Limit::UNLIMITED,
+            remembered_cancel_behavior: CancelBehavior::Ask,
+            schedule: [Limit::UNLIMITED; 24],
             schedule_per_day: false,
             weekly_schedule: Vec::new(),
             queue_slots: DEFAULT_QUEUE_SLOTS,
             default_download_dir: "~/Downloads".into(),
-            download_rules: vec![DownloadRoutingRule {
-                pattern: "*".into(),
-                directory: "~/Downloads".into(),
-            }],
+            download_rules: Vec::new(),
             discord_webhook_url: String::new(),
-            webhook_ping_mode: WebhookPingMode::None,
+            webhook_ping_mode: PingMode::None,
             webhook_ping_id: String::new(),
             web_ui_enabled: false,
             web_ui_bind_address: "0.0.0.0".into(),
-            web_ui_port: 39123,
-            web_ui_cookie_days: 30,
-            web_ui_session_secret: String::new(),
+            web_ui_port: DEFAULT_WEB_PORT,
+            web_ui_allow_tailnet: true,
+            web_ui_trusted_networks: Vec::new(),
+            web_ui_allowed_hosts: Vec::new(),
             torrent_streaming_mode: TorrentStreamingMode::Off,
             torrent_head_size_mib: 32,
             torrent_tail_size_mib: 4,
@@ -100,141 +225,207 @@ impl Default for PersistedState {
     }
 }
 
-impl PersistedState {
-    pub fn load_or_create(paths: &AppPaths) -> Result<Self> {
-        paths.ensure_dirs()?;
-        if !paths.state_file.exists() {
-            let state = Self::default();
-            state.save(&paths.state_file)?;
-            return Ok(state);
+impl Settings {
+    pub fn load_or_create(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            let settings = Self::default();
+            settings.save(path)?;
+            return Ok(settings);
         }
-        let contents = fs::read_to_string(&paths.state_file)
-            .wrap_err_with(|| format!("failed to read {}", paths.state_file.display()))?;
-        let mut state: Self = toml::from_str(&contents).wrap_err("failed to parse state.toml")?;
-        // An out-of-range slot count (an older build, a hand-edited file) should
-        // not stop the app from starting, so repair it instead of bailing.
-        let repaired = state.queue_slots.clamp(MIN_QUEUE_SLOTS, MAX_QUEUE_SLOTS);
-        if repaired != state.queue_slots {
-            state.queue_slots = repaired;
-            state.save(&paths.state_file)?;
+        let contents = std::fs::read_to_string(path)
+            .wrap_err_with(|| format!("failed to read {}", path.display()))?;
+        let mut settings: Self = toml::from_str(&contents)
+            .wrap_err_with(|| format!("failed to parse {}", path.display()))?;
+        if settings.repair() {
+            settings.save(path)?;
         }
-        state.validate()?;
-        Ok(state)
+        settings
+            .validate()
+            .wrap_err_with(|| format!("invalid settings in {}", path.display()))?;
+        Ok(settings)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        self.validate()?;
-        let serialized = toml::to_string_pretty(self)?;
-        fs::write(path, serialized).wrap_err_with(|| format!("failed to write {}", path.display()))
+        persist::write_atomic(path, toml::to_string_pretty(self)?.as_bytes())
     }
 
-    pub fn manual_limit_bps(&self) -> Result<Option<u64>> {
-        units::parse_limit(&self.manual_limit)
-    }
-
-    pub fn usual_internet_speed_bps(&self) -> Result<Option<u64>> {
-        units::parse_limit(&self.usual_internet_speed)
-    }
-
-    pub fn schedule_bps(&self) -> Result<DayLimits> {
-        parse_day(&self.schedule)
-    }
-
-    /// The stored per-day plan, Monday first. An unconfigured plan starts as
-    /// a copy of the every-day schedule.
-    pub fn weekly_schedule_bps(&self) -> Result<WeeklyLimits> {
-        if self.weekly_schedule.is_empty() {
-            return Ok([self.schedule_bps()?; 7]);
-        }
-        let days: Vec<DayLimits> = self
-            .weekly_schedule
-            .iter()
-            .map(|day| parse_day(day))
-            .collect::<Result<Vec<_>>>()?;
-        days.try_into()
-            .map_err(|_| color_eyre::eyre::eyre!("weekly schedule must contain 7 days"))
-    }
-
-    /// The plan that actually applies to each weekday, Monday first.
-    pub fn effective_week_bps(&self) -> Result<WeeklyLimits> {
-        if self.schedule_per_day {
-            self.weekly_schedule_bps()
-        } else {
-            Ok([self.schedule_bps()?; 7])
-        }
-    }
-
-    pub fn torrent_prioritize_piece_value(&self) -> Result<Option<String>> {
-        validate_torrent_size_mib(self.torrent_head_size_mib, "torrent head size")?;
-        validate_torrent_size_mib(self.torrent_tail_size_mib, "torrent tail size")?;
-        Ok(match self.torrent_streaming_mode {
-            TorrentStreamingMode::Off => None,
-            TorrentStreamingMode::StartFirst => {
-                Some(format!("head={}M", self.torrent_head_size_mib))
-            }
-            TorrentStreamingMode::StartAndEndFirst => Some(format!(
-                "head={}M,tail={}M",
-                self.torrent_head_size_mib, self.torrent_tail_size_mib
-            )),
-        })
+    /// Fix up what older builds or hand edits could leave behind. Returns
+    /// whether anything changed.
+    fn repair(&mut self) -> bool {
+        let before = self.clone();
+        self.queue_slots = self.queue_slots.clamp(MIN_QUEUE_SLOTS, MAX_QUEUE_SLOTS);
+        // Older builds stored the default folder a second time as a `*` rule.
+        self.download_rules
+            .retain(|rule| rule.pattern.trim() != routing::FALLBACK_PATTERN);
+        *self != before
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.schedule.len() != 24 {
-            bail!("schedule must contain exactly 24 entries");
-        }
-        self.manual_limit_bps()?;
-        self.usual_internet_speed_bps()?;
-        self.schedule_bps()?;
         if !self.weekly_schedule.is_empty() && self.weekly_schedule.len() != 7 {
-            bail!("weekly schedule must contain exactly 7 days");
+            bail!(ApiError::invalid(
+                "the per-day schedule must contain exactly 7 days"
+            ));
         }
-        self.weekly_schedule_bps()?;
-        validate_rules(&self.default_download_dir, &self.download_rules)?;
-        validate_discord_webhook_url(&self.discord_webhook_url)?;
-        let _ = validate_ping_id(self.webhook_ping_mode, Some(&self.webhook_ping_id))?;
+        routing::validate_rules(&self.default_download_dir, &self.download_rules)?;
+        webhook::validate_url(&self.discord_webhook_url)?;
+        webhook::validate_ping_id(self.webhook_ping_mode, &self.webhook_ping_id)?;
         validate_queue_slots(self.queue_slots)?;
-        validate_bind_address(&self.web_ui_bind_address)?;
-        validate_cookie_days(self.web_ui_cookie_days)?;
+        web::validate_bind_address(&self.web_ui_bind_address)?;
         if self.web_ui_port == 0 {
-            bail!("web ui port must be between 1 and 65535");
+            bail!(ApiError::invalid("web UI port must be between 1 and 65535"));
         }
-        self.torrent_prioritize_piece_value()?;
+        web::access::parse_networks(&self.web_ui_trusted_networks)?;
+        web::access::validate_hosts(&self.web_ui_allowed_hosts)?;
+        validate_torrent_size_mib(self.torrent_head_size_mib, "torrent head size")?;
+        validate_torrent_size_mib(self.torrent_tail_size_mib, "torrent tail size")?;
         Ok(())
+    }
+
+    /// Apply a patch, returning the validated result without touching `self`.
+    pub fn patched(&self, patch: SettingsPatch) -> Result<Self> {
+        let mut next = self.clone();
+        if let Some(mode) = patch.mode {
+            next.mode = mode;
+        }
+        if let Some(limit) = patch.manual_limit {
+            next.manual_limit = limit;
+        }
+        if let Some(limit) = patch.usual_internet_speed {
+            next.usual_internet_speed = limit;
+        }
+        if let Some(per_day) = patch.schedule_per_day {
+            next.schedule_per_day = per_day;
+        }
+        if let Some(daily) = patch.daily_schedule {
+            next.schedule = day_from(&daily)?;
+        }
+        if let Some(weekly) = patch.weekly_schedule {
+            if weekly.len() != 7 {
+                bail!(ApiError::invalid(
+                    "the per-day schedule needs exactly 7 days"
+                ));
+            }
+            next.weekly_schedule = weekly
+                .iter()
+                .map(|day| day_from(day))
+                .collect::<Result<_>>()?;
+        }
+        if let Some(day) = patch.weekday_schedule {
+            let index = usize::from(day.weekday);
+            if index >= 7 {
+                bail!(ApiError::invalid(
+                    "weekday must be between 0 (Mon) and 6 (Sun)"
+                ));
+            }
+            let mut week = next.weekly_plan();
+            week[index] = day_from(&day.limits)?;
+            next.weekly_schedule = week.to_vec();
+        }
+        if let Some(slots) = patch.queue_slots {
+            next.queue_slots = slots;
+        }
+        if let Some(routing) = patch.routing {
+            next.default_download_dir = routing.default_download_dir.trim().to_string();
+            next.download_rules = routing
+                .rules
+                .into_iter()
+                .map(|rule| RoutingRule {
+                    pattern: rule.pattern.trim().to_string(),
+                    directory: rule.directory.trim().to_string(),
+                })
+                .collect();
+        }
+        if let Some(torrent) = patch.torrent_streaming {
+            next.torrent_streaming_mode = torrent.mode;
+            next.torrent_head_size_mib = torrent.head_size_mib;
+            next.torrent_tail_size_mib = torrent.tail_size_mib;
+        }
+        if let Some(hook) = patch.webhook {
+            next.discord_webhook_url = hook.discord_webhook_url.trim().to_string();
+            next.webhook_ping_mode = hook.ping_mode;
+            next.webhook_ping_id = match hook.ping_mode {
+                PingMode::SpecificId => hook.ping_id.unwrap_or_default().trim().to_string(),
+                PingMode::None | PingMode::Everyone => String::new(),
+            };
+        }
+        if let Some(web) = patch.web_ui {
+            if let Some(enabled) = web.enabled {
+                next.web_ui_enabled = enabled;
+            }
+            if let Some(bind) = web.bind_address {
+                next.web_ui_bind_address = bind.trim().to_string();
+            }
+            if let Some(port) = web.port {
+                next.web_ui_port = port;
+            }
+            if let Some(allow) = web.allow_tailnet {
+                next.web_ui_allow_tailnet = allow;
+            }
+            if let Some(networks) = web.trusted_networks {
+                next.web_ui_trusted_networks = clean_list(networks);
+            }
+            if let Some(hosts) = web.allowed_hosts {
+                next.web_ui_allowed_hosts = clean_list(hosts);
+            }
+        }
+        if let Some(behavior) = patch.remembered_cancel_behavior {
+            next.remembered_cancel_behavior = behavior;
+        }
+        next.validate()?;
+        Ok(next)
+    }
+
+    /// The stored per-day plan, Monday first. An unconfigured plan starts as
+    /// a copy of the every-day plan.
+    pub fn weekly_plan(&self) -> [DayPlan; 7] {
+        self.weekly_schedule
+            .as_slice()
+            .try_into()
+            .unwrap_or([self.schedule; 7])
+    }
+
+    /// The plan that actually applies to each weekday, Monday first.
+    pub fn effective_week(&self) -> [DayPlan; 7] {
+        if self.schedule_per_day {
+            self.weekly_plan()
+        } else {
+            [self.schedule; 7]
+        }
     }
 }
 
-pub const DEFAULT_QUEUE_SLOTS: u8 = 3;
-
-/// Hourly limits for one day; `None` is unlimited.
-pub type DayLimits = [Option<u64>; 24];
-/// Hourly limits for a week, Monday first.
-pub type WeeklyLimits = [DayLimits; 7];
-
-fn parse_day(values: &[String]) -> Result<DayLimits> {
-    let parsed: Vec<Option<u64>> = values
-        .iter()
-        .map(|value| units::parse_limit(value))
-        .collect::<Result<Vec<_>>>()?;
-    parsed
-        .try_into()
-        .map_err(|_| color_eyre::eyre::eyre!("schedule must contain 24 entries"))
-}
-
-pub fn format_day(limits: &[Option<u64>]) -> Vec<String> {
-    limits.iter().copied().map(units::format_limit).collect()
+fn clean_list(values: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for value in values {
+        let value = value.trim().to_string();
+        if !value.is_empty() && !out.contains(&value) {
+            out.push(value);
+        }
+    }
+    out
 }
 
 pub fn validate_queue_slots(value: u8) -> Result<u8> {
     if !(MIN_QUEUE_SLOTS..=MAX_QUEUE_SLOTS).contains(&value) {
-        bail!("download slots must be between {MIN_QUEUE_SLOTS} and {MAX_QUEUE_SLOTS}");
+        bail!(ApiError::invalid(format!(
+            "download slots must be between {MIN_QUEUE_SLOTS} and {MAX_QUEUE_SLOTS}"
+        )));
     }
     Ok(value)
 }
 
-/// Parses a user-entered batch number. `None` means "unassigned" (no batch),
-/// while an outer `None` means the input was not a valid batch number.
-pub fn parse_queue_batch_token(value: &str) -> Option<Option<u32>> {
+pub fn validate_queue_batch(value: Option<u32>) -> Result<Option<u32>> {
+    if value.is_some_and(|number| number > MAX_QUEUE_BATCH) {
+        bail!(ApiError::invalid(format!(
+            "batch number must be between 0 and {MAX_QUEUE_BATCH}"
+        )));
+    }
+    Ok(value)
+}
+
+/// Parses a typed batch number. Blank or `unassigned` is no batch; `None`
+/// means the input is not a valid batch number at all.
+pub fn parse_batch_input(value: &str) -> Option<Option<u32>> {
     let value = value.trim();
     if value.is_empty() || value.eq_ignore_ascii_case("unassigned") {
         return Some(None);
@@ -243,18 +434,11 @@ pub fn parse_queue_batch_token(value: &str) -> Option<Option<u32>> {
     validate_queue_batch(Some(number)).ok()
 }
 
-pub fn validate_queue_batch(value: Option<u32>) -> Result<Option<u32>> {
-    if let Some(number) = value
-        && number > MAX_QUEUE_BATCH
-    {
-        bail!("batch number must be between 0 and {MAX_QUEUE_BATCH}");
-    }
-    Ok(value)
-}
-
 pub fn validate_torrent_size_mib(value: u32, label: &str) -> Result<()> {
     if !(1..=8192).contains(&value) {
-        bail!("{label} must be between 1 and 8192 MiB");
+        bail!(ApiError::invalid(format!(
+            "{label} must be between 1 and 8192 MiB"
+        )));
     }
     Ok(())
 }
@@ -264,64 +448,107 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_state_is_valid() {
-        PersistedState::default().validate().expect("valid");
+    fn default_settings_are_valid() {
+        Settings::default().validate().expect("valid");
     }
 
     #[test]
-    fn weekly_schedule_defaults_to_the_every_day_plan() {
-        let mut state = PersistedState {
-            schedule: (0..24).map(|i| format!("{}K", i + 1)).collect(),
-            ..PersistedState::default()
-        };
-        assert_eq!(state.weekly_schedule_bps().unwrap()[6][3], Some(4 * 1024));
+    fn legacy_state_file_still_loads() {
+        let legacy = r#"
+mode = "scheduled"
+manual_limit = "256K"
+usual_internet_speed = "1887437"
+remembered_cancel_behavior = "ask"
+schedule = ["unlimited", "unlimited", "unlimited", "unlimited", "800K", "800K", "1536K",
+  "800K", "700K", "600K", "700K", "700K", "700K", "700K", "700K", "512K", "512K", "512K",
+  "512K", "512K", "600K", "700K", "unlimited", "unlimited"]
+schedule_per_day = false
+weekly_schedule = []
+queue_slots = 40
+default_download_dir = "/tmp"
+discord_webhook_url = ""
+webhook_ping_mode = "none"
+webhook_ping_id = ""
+web_ui_enabled = true
+web_ui_bind_address = "0.0.0.0"
+web_ui_port = 39123
+web_ui_cookie_days = 30
+web_ui_session_secret = "secret"
+torrent_streaming_mode = "off"
+torrent_head_size_mib = 32
+torrent_tail_size_mib = 4
 
-        let mut weekly = vec![state.schedule.clone(); 7];
-        weekly[2][0] = "unlimited".into();
-        state.weekly_schedule = weekly;
-        assert_eq!(state.effective_week_bps().unwrap()[2][0], Some(1024));
-        state.schedule_per_day = true;
-        assert_eq!(state.effective_week_bps().unwrap()[2][0], None);
-        state.validate().expect("valid");
+[[download_rules]]
+pattern = "\\.iso$"
+directory = "/tmp"
 
-        state.weekly_schedule.pop();
-        assert!(state.validate().is_err(), "six days is invalid");
-    }
-
-    #[test]
-    fn queue_slots_bounds_are_enforced() {
-        validate_queue_slots(DEFAULT_QUEUE_SLOTS).expect("valid");
-        assert!(validate_queue_slots(0).is_err(), "zero slots is invalid");
-        assert!(
-            validate_queue_slots(MAX_QUEUE_SLOTS + 1).is_err(),
-            "too many slots is invalid"
-        );
-    }
-
-    #[test]
-    fn queue_batch_bounds_are_enforced() {
-        assert_eq!(validate_queue_batch(None).unwrap(), None);
-        assert_eq!(validate_queue_batch(Some(0)).unwrap(), Some(0));
-        assert!(
-            validate_queue_batch(Some(MAX_QUEUE_BATCH + 1)).is_err(),
-            "batch number is too large"
-        );
-    }
-
-    #[test]
-    fn torrent_priority_option_formats() {
-        let mut state = PersistedState {
-            torrent_streaming_mode: TorrentStreamingMode::StartFirst,
-            ..PersistedState::default()
-        };
+[[download_rules]]
+pattern = "*"
+directory = "/tmp"
+"#;
+        let mut settings: Settings = toml::from_str(legacy).expect("parse");
+        assert!(settings.repair());
+        settings.validate().expect("valid");
+        assert_eq!(settings.queue_slots, MAX_QUEUE_SLOTS);
+        assert_eq!(settings.manual_limit, Limit::bytes(256 * 1024));
+        assert_eq!(settings.usual_internet_speed, Limit::bytes(1_887_437));
+        assert_eq!(settings.schedule[4], Limit::bytes(800 * 1024));
         assert_eq!(
-            state.torrent_prioritize_piece_value().unwrap(),
-            Some("head=32M".into())
+            settings.download_rules.len(),
+            1,
+            "the `*` rule is folded away"
         );
-        state.torrent_streaming_mode = TorrentStreamingMode::StartAndEndFirst;
+        assert!(settings.web_ui_allow_tailnet, "tailnet access defaults on");
+
+        let saved = toml::to_string_pretty(&settings).unwrap();
+        assert!(saved.contains(r#"manual_limit = "256K""#));
+        assert!(!saved.contains("session_secret"));
+    }
+
+    #[test]
+    fn weekly_plan_defaults_to_the_every_day_plan() {
+        let mut settings = Settings::default();
+        settings.schedule[3] = Limit::bytes(4096);
+        assert_eq!(settings.weekly_plan()[6][3], Limit::bytes(4096));
+        settings.weekly_schedule = vec![settings.schedule; 6];
+        assert!(settings.validate().is_err(), "six days is invalid");
+    }
+
+    #[test]
+    fn patches_validate_before_applying() {
+        let settings = Settings::default();
+        let bad = SettingsPatch {
+            queue_slots: Some(0),
+            ..Default::default()
+        };
+        assert!(settings.patched(bad).is_err());
+
+        let per_day = SettingsPatch {
+            schedule_per_day: Some(true),
+            weekday_schedule: Some(crate::api::WeekdaySchedule {
+                weekday: 2,
+                limits: vec![Limit::bytes(1024); 24],
+            }),
+            ..Default::default()
+        };
+        let next = settings.patched(per_day).unwrap();
+        assert_eq!(next.effective_week()[2][0], Limit::bytes(1024));
+        assert_eq!(next.effective_week()[1][0], Limit::UNLIMITED);
+    }
+
+    #[test]
+    fn limits_accept_text_numbers_and_null() {
+        let limits: Vec<Limit> =
+            serde_json::from_str(r#"["1M", 2048, null, "unlimited"]"#).unwrap();
         assert_eq!(
-            state.torrent_prioritize_piece_value().unwrap(),
-            Some("head=32M,tail=4M".into())
+            limits,
+            vec![
+                Limit::bytes(1024 * 1024),
+                Limit::bytes(2048),
+                Limit::UNLIMITED,
+                Limit::UNLIMITED
+            ]
         );
+        assert!(serde_json::from_str::<Limit>(r#""fast""#).is_err());
     }
 }

@@ -1,70 +1,193 @@
-pub mod child;
-pub mod marker;
-pub mod permissions;
+//! The background daemon: owns aria2c and the torrent engine, serves the
+//! Unix socket, and runs the optional web UI.
+
+mod aria2;
+mod engine;
+pub mod lock;
+mod notify;
+mod probe;
 pub mod queue;
-pub mod reconcile;
-pub mod server;
+mod retry;
+mod server;
 pub mod service;
-pub mod snapshot;
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use color_eyre::eyre::Result;
-use tokio::sync::RwLock;
+use color_eyre::eyre::{Context, Result};
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    sync::{mpsc, oneshot, watch},
+};
+use tracing::{info, warn};
 
-use crate::{config::AppConfig, paths::AppPaths, state::PersistedState, web};
-
-pub use self::{
-    reconcile::{DaemonState, SharedDaemonState},
-    snapshot::{
-        ApiEnvelope, ApiError, ApiPayload, ApiRequest, ApiResponse, ChildLifecycle, DownloadItem,
-        DownloadStatus, QueueBatchTarget, QueueSnapshot, ResolvedHttpUrl, Snapshot,
-    },
+use self::engine::{Command, Engine};
+use crate::{
+    api::{ApiError, Payload, Request, ResolvedUrl, Snapshot},
+    config::AppConfig,
+    paths::AppPaths,
+    state::Settings,
+    web::{self, WebRuntime},
+    webhook::Webhook,
 };
 
+/// What every part of the program knows about this installation.
 #[derive(Debug)]
 pub struct AppContext {
     pub paths: AppPaths,
     pub config: AppConfig,
-    pub state: RwLock<PersistedState>,
-    pub current_executable_path: String,
-    pub current_build_id: String,
+    pub executable: PathBuf,
+    pub build_id: String,
 }
 
-pub type SharedApp = Arc<AppContext>;
+/// A cheap, cloneable way to talk to the engine.
+#[derive(Clone)]
+pub struct DaemonHandle {
+    commands: mpsc::Sender<Command>,
+    snapshots: watch::Receiver<Arc<Snapshot>>,
+    prober: probe::Prober,
+}
 
-impl AppContext {
-    pub fn new(
-        paths: AppPaths,
-        config: AppConfig,
-        state: PersistedState,
-        current_executable_path: String,
-        current_build_id: String,
-    ) -> Self {
-        Self {
-            paths,
-            config,
-            state: RwLock::new(state),
-            current_executable_path,
-            current_build_id,
-        }
+impl DaemonHandle {
+    pub fn snapshot(&self) -> Arc<Snapshot> {
+        self.snapshots.borrow().clone()
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<Arc<Snapshot>> {
+        self.snapshots.clone()
+    }
+
+    pub async fn resolve(&self, url: &str) -> Result<ResolvedUrl, ApiError> {
+        self.prober.resolve(url).await
+    }
+
+    pub async fn request(&self, request: Request) -> Result<Option<Payload>, ApiError> {
+        let resolved = match &request {
+            Request::ResolveUrl { url } => {
+                return self.resolve(url).await.map(|r| Some(Payload::Resolved(r)));
+            }
+            Request::TestWebhook => return self.test_webhook().await.map(|()| None),
+            Request::AddDownload(add) if crate::links::is_http(&add.url) => {
+                Some(self.resolve(&add.url).await?)
+            }
+            _ => None,
+        };
+        self.call(|reply| Command::Request {
+            request,
+            resolved,
+            reply,
+        })
+        .await
+    }
+
+    /// Add a `.torrent` file's contents (the qBittorrent API uploads these).
+    pub async fn add_torrent_file(
+        &self,
+        bytes: Vec<u8>,
+        directory: Option<String>,
+        sequential: Option<bool>,
+    ) -> Result<Option<Payload>, ApiError> {
+        self.call(|reply| Command::AddTorrentFile {
+            bytes,
+            directory,
+            sequential,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn set_sequential(&self, info_hash: String, enabled: bool) {
+        let _ = self
+            .commands
+            .send(Command::SetSequential { info_hash, enabled })
+            .await;
+    }
+
+    async fn call(
+        &self,
+        command: impl FnOnce(oneshot::Sender<engine::Reply>) -> Command,
+    ) -> Result<Option<Payload>, ApiError> {
+        let (reply, response) = oneshot::channel();
+        let stopped = || ApiError::unavailable("the daemon is shutting down");
+        self.commands
+            .send(command(reply))
+            .await
+            .map_err(|_| stopped())?;
+        response.await.map_err(|_| stopped())?
+    }
+
+    async fn test_webhook(&self) -> Result<(), ApiError> {
+        let snapshot = self.snapshot();
+        let hooks = &snapshot.webhooks;
+        let hook = Webhook::configured(
+            &hooks.discord_webhook_url,
+            hooks.ping_mode,
+            hooks.ping_id.as_deref().unwrap_or_default(),
+        )
+        .ok_or_else(|| ApiError::invalid("set a Discord webhook URL first"))?;
+        hook.post(
+            "AriaTUI test notification",
+            "If you can read this, download notifications will arrive here.",
+        )
+        .await
+        .map_err(|error| ApiError::unavailable(format!("{error:#}")))
     }
 }
 
-pub async fn run(app: SharedApp) -> Result<()> {
-    let daemon_state = DaemonState::new(app.clone()).await?;
-    let shared = Arc::new(daemon_state);
-    let _marker = marker::DaemonMarker::create(&app)?;
-
-    let reconcile_task = tokio::spawn(reconcile::run(shared.clone()));
-    let server_task = tokio::spawn(server::run(shared.clone()));
-    let web_task = tokio::spawn(web::supervise(shared.clone()));
-
-    tokio::select! {
-        result = reconcile_task => result??,
-        result = server_task => result??,
-        result = web_task => result??,
+pub async fn run(app: AppContext) -> Result<()> {
+    let app = Arc::new(app);
+    app.paths.ensure_dirs()?;
+    let _lock = lock::InstanceLock::acquire(
+        &app.paths.daemon_lock_file,
+        &lock::RunningDaemon {
+            pid: std::process::id(),
+            build_id: app.build_id.clone(),
+            executable: app.executable.display().to_string(),
+        },
+    )?;
+    // Files older versions kept next to the socket.
+    for stale in [".daemon", ".snapshot"] {
+        let _ = std::fs::remove_file(app.paths.runtime_dir.join(stale));
     }
+    let settings = Settings::load_or_create(&app.paths.state_file)?;
+    let listener = server::bind(&app.paths.socket_path)?;
 
-    Ok(())
+    let (web_tx, web_rx) = watch::channel(WebRuntime::default());
+    let (engine, snapshots) = Engine::new(app.clone(), settings, web_rx)
+        .await
+        .wrap_err("failed to start the download engine")?;
+    let (commands, receiver) = mpsc::channel(64);
+    let handle = DaemonHandle {
+        prober: probe::Prober::new(Duration::from_secs(
+            app.config.daemon.rpc_request_timeout_secs.max(2),
+        )),
+        commands,
+        snapshots,
+    };
+    let engine_task = tokio::spawn(engine.run(receiver));
+    info!("daemon listening on {}", app.paths.socket_path.display());
+
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let outcome = tokio::select! {
+        result = server::serve(listener, handle.clone()) => result,
+        result = web::supervise(handle.clone(), web_tx) => result,
+        _ = terminate.recv() => { info!("received SIGTERM"); Ok(()) }
+        _ = interrupt.recv() => { info!("received SIGINT"); Ok(()) }
+    };
+
+    let (done, stopped) = oneshot::channel();
+    if handle
+        .commands
+        .send(Command::Shutdown { done })
+        .await
+        .is_ok()
+        && tokio::time::timeout(Duration::from_secs(10), stopped)
+            .await
+            .is_err()
+    {
+        warn!("the engine did not stop in time");
+    }
+    engine_task.abort();
+    let _ = std::fs::remove_file(&app.paths.socket_path);
+    outcome
 }

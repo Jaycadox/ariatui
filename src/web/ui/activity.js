@@ -1,8 +1,7 @@
 // Activity: finished, failed and removed downloads with live filtering.
-import { useMemo, useRef, useState } from "preact/hooks";
-import { html, Icon, act, appState, useStore, useAction, useHotkey, toast, toastError, formatBytes, plural, copyText } from "./lib.js";
-import { Button, Badge, Card, Dialog, Segmented, Empty, Kbd } from "./components.js";
-import { Highlight } from "./downloads.js";
+import { useMemo, useState } from "preact/hooks";
+import { html, Icon, appState, request, useStore, useAction, toast, formatBytes, plural, copyText, matchesSearch } from "./lib.js";
+import { Button, Badge, Card, Dialog, Segmented, Empty, SearchBox, SortSelect, Highlight } from "./components.js";
 
 const FILTERS = [
   { value: "all", label: "All", test: () => true },
@@ -11,7 +10,7 @@ const FILTERS = [
   { value: "removed", label: "Removed", test: (item) => item.status === "removed" },
 ];
 const SORTS = {
-  recent: { label: "Recent", compare: () => 0 },
+  recent: { label: "Recent" },
   name: { label: "Name", compare: (a, b) => a.name.localeCompare(b.name) },
   size: { label: "Size", compare: (a, b) => b.total_bytes - a.total_bytes },
   status: { label: "Status", compare: (a, b) => a.status.localeCompare(b.status) },
@@ -19,52 +18,42 @@ const SORTS = {
 const STATUS_ICON = { complete: "ok", error: "alert", removed: "x" };
 
 export function ActivityPage() {
-  const state = useStore(appState);
+  const items = useStore(appState).history_downloads;
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("all");
   const [sort, setSort] = useState("recent");
   const [open, setOpen] = useState(null);
-  const [removing, setRemoving] = useState({});
   const [confirm, setConfirm] = useState(false);
   const [busy, run] = useAction();
-  const searchRef = useRef();
-  useHotkey("/", () => searchRef.current?.focus(), []);
   const needle = search.trim().toLowerCase();
-  const items = state.history_downloads;
   const counts = Object.fromEntries(FILTERS.map((entry) => [entry.value, items.filter(entry.test).length]));
   const visible = useMemo(() => {
     const test = FILTERS.find((entry) => entry.value === filter).test;
-    const list = items.filter((item) => test(item) && (!needle || [item.name, item.gid, item.primary_path, item.source_uri, item.error_message]
-      .some((value) => value && value.toLowerCase().includes(needle))));
-    return sort === "recent" ? list : [...list].sort(SORTS[sort].compare);
+    const list = items.filter((item) => test(item) && matchesSearch(item, needle));
+    const compare = SORTS[sort].compare;
+    return compare ? [...list].sort(compare) : list;
   }, [items, filter, needle, sort]);
-  const totalBytes = visible.reduce((sum, item) => sum + (item.status === "complete" ? item.total_bytes : 0), 0);
+  const doneBytes = visible.reduce((sum, item) => sum + (item.status === "complete" ? item.total_bytes : 0), 0);
+  const entries = plural(items.length, "entry", "entries");
 
-  async function forget(item) {
-    setRemoving((map) => ({ ...map, [item.gid]: true }));
-    try {
-      await act("remove_history", { gid: item.gid });
-    } catch (error) {
-      toastError(error);
-    } finally {
-      setRemoving((map) => ({ ...map, [item.gid]: false }));
-    }
-  }
+  const retry = (item) => run(item.gid, async () => {
+    await request("add_download", { url: item.source_uri, filename: item.name });
+    toast(`Re-queued ${item.name}`);
+  });
+  const forget = (item) => run(`forget-${item.gid}`, () => request("remove_history", { gid: item.gid }));
+  const purge = () => run("purge", async () => {
+    await request("purge_history");
+    setConfirm(false);
+    toast("History cleared");
+  });
 
   return html`
     <div class="toolbar">
-      <div class="input-wrap search">
-        <${Icon} name="search" size=${13} />
-        <input ref=${searchRef} class="input" type="search" placeholder="Search activity…" value=${search}
-          onInput=${(event) => setSearch(event.target.value)} onKeyDown=${(event) => event.key === "Escape" && setSearch("")} />
-        <span class="adornment">${needle ? html`<span class="tabular">${visible.length}/${items.length}</span>` : html`<${Kbd}>/</${Kbd}>`}</span>
-      </div>
+      <${SearchBox} value=${search} onInput=${setSearch} placeholder="Search activity…" shown=${visible.length} total=${items.length} />
       <${Segmented} label="Filter activity" value=${filter} onChange=${setFilter}
         options=${FILTERS.map((entry) => ({ value: entry.value, label: entry.label, count: counts[entry.value] }))} />
-      <select class="select" style="width:auto" value=${sort} onChange=${(event) => setSort(event.target.value)} aria-label="Sort">
-        ${Object.entries(SORTS).map(([value, entry]) => html`<option value=${value}>Sort: ${entry.label}</option>`)}
-      </select>
-      <span class="muted tabular">${plural(visible.length, "item")} · ${formatBytes(totalBytes)} done</span>
+      <${SortSelect} sorts=${SORTS} value=${sort} onChange=${setSort} />
+      <span class="muted tabular">${plural(visible.length, "item")} · ${formatBytes(doneBytes)} done</span>
       <div class="grow"></div>
       <${Button} size="sm" variant="ghost" class="danger" icon="trash" disabled=${!items.length} onClick=${() => setConfirm(true)}>Clear history</${Button}>
     </div>
@@ -75,7 +64,8 @@ export function ActivityPage() {
             <thead><tr><th></th><th>Name</th><th>Status</th><th class="r">Size</th><th>Details</th><th></th></tr></thead>
             <tbody>
               ${visible.map((item) => html`
-                <tr key=${item.gid} class=${`act-row ${removing[item.gid] ? "removing" : ""}`} onClick=${(event) => !event.target.closest("button") && setOpen(open === item.gid ? null : item.gid)} style="cursor:pointer">
+                <tr key=${item.gid} class=${`act-row ${busy === `forget-${item.gid}` ? "removing" : ""}`} style="cursor:pointer"
+                  onClick=${(event) => !event.target.closest("button") && setOpen(open === item.gid ? null : item.gid)}>
                   <td><${Icon} name=${STATUS_ICON[item.status] || "file"} size=${14} /></td>
                   <td class="truncate" style="max-width:420px" title=${item.name}><${Highlight} text=${item.name} needle=${needle} /></td>
                   <td><${Badge} variant=${item.status}>${item.status}</${Badge}></td>
@@ -84,7 +74,7 @@ export function ActivityPage() {
                   <td class="r" style="white-space:nowrap">
                     ${item.source_uri && html`<${Button} size="xs" variant="ghost" icon="copy" aria-label="Copy link" data-tip="Copy link" onClick=${() => copyText(item.source_uri, "Link copied")} />`}
                     ${item.status !== "complete" && item.source_uri && html`<${Button} size="xs" variant="ghost" icon="redo" aria-label="Retry" data-tip="Download again"
-                      loading=${busy === item.gid} onClick=${() => run(item.gid, () => act("add", { url: item.source_uri, filename: item.name }).then(() => toast(`Re-queued ${item.name}`)))} />`}
+                      loading=${busy === item.gid} onClick=${() => retry(item)} />`}
                     <${Button} size="xs" variant="ghost" class="danger" icon="x" aria-label="Forget" data-tip="Forget" data-tip-pos="left" onClick=${() => forget(item)} />
                   </td>
                 </tr>
@@ -92,13 +82,12 @@ export function ActivityPage() {
                   <dt>Path</dt><dd class="mono">${item.primary_path || "—"}</dd>
                   <dt>Source</dt><dd class="mono">${item.source_uri || "—"}</dd>
                   <dt>GID</dt><dd class="mono">${item.gid}</dd>
-                  ${item.error_message && html`<dt>Error</dt><dd class="err" style="color:#fca5a5">${item.error_message}</dd>`}
+                  ${item.error_message && html`<dt>Error</dt><dd class="err">${item.error_message}</dd>`}
                 </dl></td></tr>`}`)}
             </tbody>
           </table>`}
     </${Card}>
-    <${Dialog} open=${confirm} onClose=${() => setConfirm(false)} title="Clear history?" desc=${`Forget all ${plural(items.length, "entry", "entries")}. Files on disk are not touched.`}
+    <${Dialog} open=${confirm} onClose=${() => setConfirm(false)} title="Clear history?" desc=${`Forget all ${entries}. Files on disk are not touched.`}
       footer=${html`<${Button} variant="ghost" onClick=${() => setConfirm(false)}>Cancel</${Button}>
-        <${Button} variant="destructive" loading=${busy === "purge"} onClick=${() => run("purge", () => act("purge_history").then(() => { setConfirm(false); toast("History cleared"); }))}>
-          Clear ${plural(items.length, "entry", "entries")}</${Button}>`} />`;
+        <${Button} variant="destructive" loading=${busy === "purge"} onClick=${purge}>Clear ${entries}</${Button}>`} />`;
 }

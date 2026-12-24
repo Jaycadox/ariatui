@@ -1,27 +1,32 @@
+//! The scriptable CLI: every subcommand except `ui`, `daemon`, and
+//! `service` talks to the daemon over its socket.
+
 use std::{
     collections::BTreeMap,
-    io::{self, IsTerminal},
-    path::{Path, PathBuf},
+    io::{IsTerminal, Read},
+    path::Path,
     time::{Duration, Instant},
 };
 
-use color_eyre::eyre::{Result, bail, eyre};
+use color_eyre::eyre::{Result, bail};
 use serde_json::{Value, json};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
-    time::timeout,
-};
 
 use crate::{
+    api::{
+        AddDownload, ApiError, BatchTarget, DownloadItem, DownloadStatus, Payload, Request,
+        RoutingPatch, SettingsPatch, Snapshot, TorrentStreamingPatch, WebUiPatch, WebhookPatch,
+        WeekdaySchedule,
+    },
     cli::*,
-    daemon::{ApiEnvelope, ApiPayload, ApiRequest, ApiResponse, DownloadItem, Snapshot},
+    client::DaemonClient,
     paths::AppPaths,
-    routing::{DownloadRoutingRule, match_rule},
-    state::{ManualOrScheduled, TorrentStreamingMode},
+    routing::{self, RoutingRule},
+    state::{Limit, SpeedMode, TorrentStreamingMode},
     units,
-    webhook::WebhookPingMode,
+    webhook::PingMode,
 };
+
+const API_VERSION: &str = "2";
 
 pub fn is_control_command(command: &Commands) -> bool {
     !matches!(
@@ -30,169 +35,219 @@ pub fn is_control_command(command: &Commands) -> bool {
     )
 }
 
+/// Print the failure in the requested format and return the exit code.
 pub fn report_error(cli: &Cli, error: &color_eyre::Report) -> i32 {
-    let message = error.to_string();
-    let (code, exit) = if message.contains("partial batch") {
-        ("partial_batch_failure", 10)
-    } else if message.contains("timed out") {
-        ("timeout", 7)
-    } else if message.contains("connect to daemon") {
-        ("daemon_unavailable", 3)
-    } else if message.contains("not found") {
-        ("not_found", 4)
-    } else if message.contains("ambiguous") {
-        ("ambiguous_selector", 5)
-    } else if message.contains("path_not_permitted") || message.contains("permission") {
-        ("permission_denied", 6)
-    } else if message.contains("unsupported") {
-        ("unsupported", 9)
-    } else if message.contains("invalid")
-        || message.contains("must ")
-        || message.contains("requires --yes")
-    {
-        ("invalid_input", 2)
+    let error = ApiError::from_report(error);
+    if output_format(cli) == OutputFormat::Human {
+        eprintln!("ariatui: {}", error.message);
     } else {
-        ("operation_failed", 8)
-    };
-    if cli.json || matches!(cli.format, Some(OutputFormat::Json | OutputFormat::Jsonl)) {
-        println!(
-            "{}",
-            serde_json::to_string(&json!({
-                "api_version":"1",
-                "ok":false,
-                "error":{"code":code,"message":message,"retryable":matches!(exit,3|7|8)}
-            }))
-            .expect("error response is serializable")
-        );
-    } else {
-        eprintln!("AriaTUI command failed: {message}");
+        let body = json!({
+            "api_version": API_VERSION,
+            "ok": false,
+            "error": {
+                "code": error.code,
+                "message": error.message,
+                "retryable": error.code.retryable(),
+            },
+        });
+        println!("{body}");
     }
-    exit
+    error.code.exit_code()
+}
+
+fn output_format(cli: &Cli) -> OutputFormat {
+    if cli.json {
+        return OutputFormat::Json;
+    }
+    cli.format.unwrap_or(if std::io::stdout().is_terminal() {
+        OutputFormat::Human
+    } else {
+        OutputFormat::Json
+    })
+}
+
+struct Ctl {
+    client: DaemonClient,
+    format: OutputFormat,
+}
+
+impl Ctl {
+    fn emit(&self, command: &str, data: Value, human: impl FnOnce() -> String) -> Result<()> {
+        let envelope =
+            || json!({ "api_version": API_VERSION, "ok": true, "command": command, "data": data });
+        match self.format {
+            OutputFormat::Human => println!("{}", human()),
+            OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&envelope())?),
+            OutputFormat::Jsonl => println!("{}", envelope()),
+            OutputFormat::Tsv => print_tsv(&data),
+        }
+        Ok(())
+    }
+
+    async fn snapshot(&self) -> Result<Snapshot> {
+        Ok(self.client.snapshot().await?)
+    }
+
+    async fn send(&self, request: Request) -> Result<crate::client::Reply> {
+        Ok(self.client.request(request).await?)
+    }
+
+    /// Apply a change and print a confirmation.
+    async fn apply(&self, request: Request, message: &str) -> Result<()> {
+        self.send(request).await?;
+        self.emit("mutation", json!({ "applied": true }), || message.into())
+    }
+
+    async fn settings(&self, patch: SettingsPatch, message: &str) -> Result<()> {
+        self.apply(Request::UpdateSettings(patch), message).await
+    }
+
+    /// Run a request against one selected download.
+    async fn on_download(
+        &self,
+        selector: &Selector,
+        make: impl FnOnce(String) -> Request,
+        verb: &str,
+    ) -> Result<()> {
+        let snapshot = self.snapshot().await?;
+        let item = select(&snapshot, selector)?;
+        let (gid, name) = (item.gid.clone(), item.name.clone());
+        let reply = self.send(make(gid.clone())).await?;
+        let download = reply.snapshot.as_ref().and_then(|s| s.find(&gid)).cloned();
+        self.emit(
+            "download.update",
+            json!({ "gid": gid, "name": name, "action": verb, "download": download }),
+            || format!("{name} ({gid}) {verb}."),
+        )
+    }
 }
 
 pub async fn run(cli: &Cli, paths: &AppPaths, command: Commands) -> Result<()> {
-    let format = if cli.json {
-        OutputFormat::Json
-    } else {
-        cli.format.unwrap_or_else(|| {
-            if io::stdout().is_terminal() {
-                OutputFormat::Human
-            } else {
-                OutputFormat::Json
-            }
-        })
+    let ctl = Ctl {
+        client: DaemonClient::new(
+            cli.socket
+                .clone()
+                .unwrap_or_else(|| paths.socket_path.clone()),
+            parse_duration(&cli.timeout)?,
+        ),
+        format: output_format(cli),
     };
-    let request_timeout = parse_duration(&cli.timeout)?;
-    let client = Client::new(
-        discover_socket(cli.socket.as_deref(), paths),
-        request_timeout,
-        cli.request_id.clone(),
-    );
     match command {
         Commands::Status { watch, interval } => {
             let interval = parse_duration(&interval)?;
             loop {
-                let snapshot = client.snapshot().await?;
-                emit(
-                    format,
-                    "status",
-                    status_value(&snapshot),
-                    human_status(&snapshot),
-                )?;
+                let snapshot = ctl.snapshot().await?;
+                ctl.emit("status", status_json(&snapshot), || human_status(&snapshot))?;
                 if !watch {
-                    break;
+                    return Ok(());
                 }
                 tokio::time::sleep(interval).await;
             }
         }
-        Commands::Doctor => doctor(format, &client, paths).await?,
-        Commands::Capabilities => emit(
-            format,
-            "capabilities",
-            capabilities(),
-            "AriaTUI CLI API v1: structured output and all primary daemon controls are available"
-                .into(),
-        )?,
-        Commands::Events { interval, count } => {
-            events(format, &client, parse_duration(&interval)?, count).await?
-        }
+        Commands::Doctor => doctor(&ctl, paths).await,
+        Commands::Capabilities => ctl.emit("capabilities", capabilities(), || {
+            "Run with --json for the machine-readable description.".into()
+        }),
+        Commands::Events { count } => events(&ctl, count).await,
         Commands::Batch {
             file,
             stop_on_error,
-        } => batch(format, &client, &file, stop_on_error).await?,
-        Commands::Api { command } => match command {
-            ApiCommands::Request { payload } => {
-                let request: ApiRequest = serde_json::from_str(&payload)?;
-                let response = client.request(request).await?;
-                emit(
-                    format,
-                    "api.request",
-                    serde_json::to_value(response)?,
-                    "Raw API request completed.".into(),
-                )?;
-            }
-        },
-        Commands::Schema { command } => emit(
-            format,
-            "schema",
-            schema(command.as_deref()),
-            "Use --json to read the command and output contract.".into(),
-        )?,
-        Commands::Download { command } => download(format, &client, command).await?,
-        Commands::Queue { command } => queue(format, &client, command).await?,
-        Commands::History { command } => history(format, &client, command).await?,
-        Commands::Speed { command } => speed(format, &client, command).await?,
-        Commands::Schedule { command } => schedule(format, &client, command).await?,
-        Commands::Route { command } => route(format, &client, command).await?,
-        Commands::Torrent { command } => torrent(format, &client, command).await?,
-        Commands::Web { command } => web(format, &client, command).await?,
-        Commands::Webhook { command } => webhook(format, &client, command).await?,
-        Commands::Config { command } => config(format, &client, command).await?,
-        _ => bail!("command is not a control command"),
+        } => batch(&ctl, &file, stop_on_error).await,
+        Commands::Api { request } => {
+            let request: Request = serde_json::from_str(&request)
+                .map_err(|error| ApiError::invalid(format!("not an API request: {error}")))?;
+            let reply = ctl.send(request).await?;
+            ctl.emit(
+                "api",
+                json!({ "payload": reply.payload, "snapshot": reply.snapshot }),
+                || "Request completed.".into(),
+            )
+        }
+        Commands::Download { command } => download(&ctl, command).await,
+        Commands::Queue { command } => queue(&ctl, command).await,
+        Commands::History { command } => history(&ctl, command).await,
+        Commands::Speed { command } => speed(&ctl, command).await,
+        Commands::Schedule { command } => schedule(&ctl, command).await,
+        Commands::Route { command } => route(&ctl, command).await,
+        Commands::Torrent { command } => torrent(&ctl, command).await,
+        Commands::Web { command } => web(&ctl, command).await,
+        Commands::Webhook { command } => webhook(&ctl, command).await,
+        Commands::Ui | Commands::Daemon | Commands::Service { .. } => {
+            unreachable!("not a control command")
+        }
     }
-    Ok(())
 }
 
-async fn events(
-    format: OutputFormat,
-    client: &Client,
-    interval: Duration,
-    count: Option<usize>,
-) -> Result<()> {
-    let mut previous = client.snapshot().await?;
-    let mut emitted = 0usize;
-    loop {
-        tokio::time::sleep(interval).await;
-        let next = client.snapshot().await?;
-        for item in next
-            .current_downloads
-            .iter()
-            .chain(next.history_downloads.iter())
-        {
-            let old = previous
-                .current_downloads
-                .iter()
-                .chain(previous.history_downloads.iter())
-                .find(|old| old.gid == item.gid);
-            if old != Some(item) {
-                let kind = if old.is_none() {
-                    "download.added"
-                } else {
-                    match item.status {
-                        crate::daemon::DownloadStatus::Complete => "download.completed",
-                        crate::daemon::DownloadStatus::Error => "download.failed",
-                        _ => "download.changed",
-                    }
+async fn doctor(ctl: &Ctl, paths: &AppPaths) -> Result<()> {
+    let socket = ctl.client.socket();
+    let probe = ctl.client.snapshot().await;
+    let data = json!({
+        "socket": socket,
+        "socket_exists": socket.exists(),
+        "config_path": paths.config_file,
+        "state_path": paths.state_file,
+        "daemon_reachable": probe.is_ok(),
+        "error": probe.as_ref().err().map(|error| &error.message),
+        "aria2": probe.as_ref().ok().map(|s| &s.aria2),
+        "warnings": probe.as_ref().ok().map(|s| &s.warnings),
+    });
+    ctl.emit("doctor", data, || match &probe {
+        Ok(snapshot) => format!(
+            "OK    daemon reachable at {}\n{}    aria2 is {:?}{}\nWarnings: {}",
+            socket.display(),
+            if snapshot.aria2.last_error.is_some() {
+                "WARN"
+            } else {
+                "OK  "
+            },
+            snapshot.aria2.lifecycle,
+            snapshot
+                .aria2
+                .last_error
+                .as_ref()
+                .map(|error| format!(" ({error})"))
+                .unwrap_or_default(),
+            join_or_none(&snapshot.warnings),
+        ),
+        Err(error) => format!(
+            "FAIL  {}\nSocket checked: {}",
+            error.message,
+            socket.display()
+        ),
+    })
+}
+
+/// Emit one event per download change, following the daemon's live stream.
+async fn events(ctl: &Ctl, count: Option<usize>) -> Result<()> {
+    let format = match ctl.format {
+        OutputFormat::Json => OutputFormat::Jsonl,
+        other => other,
+    };
+    let ctl = Ctl {
+        client: ctl.client.clone(),
+        format,
+    };
+    let mut stream = ctl.client.subscribe().await?;
+    let mut previous: Option<Snapshot> = None;
+    let mut emitted = 0;
+    while let Some(next) = stream.recv().await {
+        if let Some(previous) = &previous {
+            for item in next.current_downloads.iter().chain(&next.history_downloads) {
+                let old = previous.find(&item.gid);
+                if old == Some(item) {
+                    continue;
+                }
+                let kind = match (old, item.status) {
+                    (None, _) => "download.added",
+                    (Some(old), status) if old.status == status => continue,
+                    (_, DownloadStatus::Complete) => "download.completed",
+                    (_, DownloadStatus::Error) => "download.failed",
+                    _ => "download.status",
                 };
-                emit(
-                    if format == OutputFormat::Json {
-                        OutputFormat::Jsonl
-                    } else {
-                        format
-                    },
+                ctl.emit(
                     "events",
-                    json!({"type":kind,"at":chrono::Utc::now().to_rfc3339(),"download":item}),
-                    format!("{kind}: {} ({})", item.name, item.gid),
+                    json!({ "type": kind, "at": chrono::Utc::now().to_rfc3339(), "download": item }),
+                    || format!("{kind}: {} ({}) {}", item.name, item.gid, item.status),
                 )?;
                 emitted += 1;
                 if count.is_some_and(|limit| emitted >= limit) {
@@ -200,228 +255,132 @@ async fn events(
                 }
             }
         }
-        previous = next;
+        previous = Some(next);
     }
+    bail!(ApiError::unavailable("the daemon closed the event stream"))
 }
 
-async fn batch(format: OutputFormat, client: &Client, file: &Path, stop: bool) -> Result<()> {
+async fn batch(ctl: &Ctl, file: &Path, stop_on_error: bool) -> Result<()> {
     let contents = if file == Path::new("-") {
-        let mut value = String::new();
-        std::io::Read::read_to_string(&mut std::io::stdin(), &mut value)?;
-        value
+        let mut input = String::new();
+        std::io::stdin().read_to_string(&mut input)?;
+        input
     } else {
         std::fs::read_to_string(file)?
     };
-    let requests: Vec<ApiRequest> = serde_json::from_str(&contents)
-        .map_err(|error| eyre!("batch input must be a JSON array of API requests: {error}"))?;
+    let requests: Vec<Request> = serde_json::from_str(&contents).map_err(|error| {
+        ApiError::invalid(format!(
+            "batch input must be a JSON array of API requests: {error}"
+        ))
+    })?;
     let mut results = Vec::with_capacity(requests.len());
+    let mut failures = 0;
     for (index, request) in requests.into_iter().enumerate() {
-        match client.request(request).await {
-            Ok(response) => results.push(json!({"index":index,"ok":true,"response":response})),
+        match ctl.client.request(request).await {
+            Ok(reply) => {
+                results.push(json!({ "index": index, "ok": true, "payload": reply.payload }))
+            }
             Err(error) => {
-                results
-                    .push(json!({"index":index,"ok":false,"error":{"message":error.to_string()}}));
-                if stop {
+                failures += 1;
+                results.push(json!({ "index": index, "ok": false, "error": error }));
+                if stop_on_error {
                     break;
                 }
             }
         }
     }
-    let failures = results.iter().filter(|v| v["ok"] == false).count();
-    emit(
-        format,
+    ctl.emit(
         "batch",
-        json!({"results":results,"failures":failures}),
-        format!("Batch completed with {failures} failure(s)."),
+        json!({ "results": results, "failures": failures }),
+        || format!("Batch finished with {failures} failure(s)."),
     )?;
     if failures > 0 {
-        bail!("partial batch failure: {failures} operation(s) failed")
+        bail!(ApiError::invalid(format!(
+            "{failures} batch request(s) failed"
+        )));
     }
     Ok(())
 }
 
-#[derive(Clone)]
-struct Client {
-    socket: PathBuf,
-    timeout: Duration,
-    request_id: Option<String>,
-}
+/* ------------------------------------------------------------------------ */
+/* Downloads                                                                */
+/* ------------------------------------------------------------------------ */
 
-impl Client {
-    fn new(socket: PathBuf, timeout: Duration, request_id: Option<String>) -> Self {
-        Self {
-            socket,
-            timeout,
-            request_id,
-        }
-    }
-    async fn request(&self, request: ApiRequest) -> Result<ApiResponse> {
-        let mut stream = timeout(self.timeout, UnixStream::connect(&self.socket))
-            .await
-            .map_err(|_| {
-                eyre!(
-                    "timed out connecting to daemon at {}",
-                    self.socket.display()
-                )
-            })?
-            .map_err(|error| {
-                eyre!(
-                    "failed to connect to daemon at {}: {error}",
-                    self.socket.display()
-                )
-            })?;
-        let id = self.request_id.clone().unwrap_or_else(|| {
-            format!(
-                "cli-{}-{}",
-                std::process::id(),
-                chrono::Utc::now().timestamp_millis()
-            )
-        });
-        let bytes = serde_json::to_vec(&ApiEnvelope { id, request })?;
-        stream.write_all(&bytes).await?;
-        stream.write_all(b"\n").await?;
-        stream.flush().await?;
-        let mut line = String::new();
-        timeout(self.timeout, BufReader::new(stream).read_line(&mut line))
-            .await
-            .map_err(|_| eyre!("timed out waiting for daemon response"))??;
-        let response: ApiResponse = serde_json::from_str(&line)?;
-        if !response.ok {
-            bail!(
-                "{}",
-                response
-                    .error
-                    .map(|e| e.message)
-                    .unwrap_or_else(|| "daemon request failed".into())
-            );
-        }
-        Ok(response)
-    }
-    async fn snapshot(&self) -> Result<Snapshot> {
-        self.request(ApiRequest::GetSnapshot)
-            .await?
-            .result
-            .ok_or_else(|| eyre!("daemon returned no snapshot"))
-    }
-    async fn mutate(&self, request: ApiRequest) -> Result<ApiResponse> {
-        self.request(request).await
-    }
-}
-
-fn discover_socket(explicit: Option<&Path>, paths: &AppPaths) -> PathBuf {
-    if let Some(path) = explicit {
-        return path.to_path_buf();
-    }
-    if paths.socket_path.exists() {
-        return paths.socket_path.clone();
-    }
-    let system = PathBuf::from("/run/ariatui/daemon.sock");
-    if system.exists() {
-        system
-    } else {
-        paths.socket_path.clone()
-    }
-}
-
-async fn doctor(format: OutputFormat, client: &Client, paths: &AppPaths) -> Result<()> {
-    let socket_exists = client.socket.exists();
-    let probe = client.snapshot().await;
-    let value = json!({"socket": client.socket, "socket_exists": socket_exists, "config_path": paths.config_file, "state_path": paths.state_file, "daemon_reachable": probe.is_ok(), "aria2": probe.as_ref().ok().map(|s| &s.aria2_status), "warnings": probe.as_ref().ok().map(|s| &s.warnings)});
-    let human = match probe {
-        Ok(s) => format!(
-            "OK: daemon reachable at {}\nOK: aria2 lifecycle is {:?}\nWarnings: {}",
-            client.socket.display(),
-            s.aria2_status.lifecycle,
-            if s.warnings.is_empty() {
-                "none".into()
-            } else {
-                s.warnings.join("; ")
-            }
-        ),
-        Err(e) => format!("FAIL: {e}\nSocket checked: {}", client.socket.display()),
-    };
-    emit(format, "doctor", value, human)
-}
-
-async fn download(format: OutputFormat, client: &Client, command: DownloadCommands) -> Result<()> {
+async fn download(ctl: &Ctl, command: DownloadCommands) -> Result<()> {
     match command {
         DownloadCommands::Add(args) => {
-            let options = add_options(&args)?;
+            let add = AddDownload {
+                options: aria2_options(&args)?,
+                url: args.url,
+                filename: args.output_name,
+                directory: args.dir.as_deref().map(absolute_path).transpose()?,
+                batch: args.batch,
+                paused: args.paused,
+                idempotency_key: args.idempotency_key,
+            };
             if args.dry_run {
-                return emit(
-                    format,
+                return ctl.emit(
                     "download.add",
-                    json!({"dry_run":true,"url":args.url,"directory":args.dir,"output_name":args.output_name,"options":options}),
-                    "Download request is valid (dry run; nothing added).".into(),
+                    json!({ "dry_run": true, "request": add }),
+                    || "The request is valid (dry run; nothing added).".into(),
                 );
             }
-            let directory = args.dir.as_deref().map(expand_cli_path).transpose()?;
-            let response = client
-                .mutate(ApiRequest::AddDownload {
-                    url: args.url,
-                    filename: args.output_name,
-                    directory,
-                    options,
-                    idempotency_key: args.idempotency_key,
-                })
-                .await?;
-            let data = match response.payload {
-                Some(ApiPayload::Download { download, created }) => {
-                    json!({"download":download,"created":created})
-                }
-                _ => json!({"created":true,"snapshot":response.result}),
+            let reply = ctl.send(Request::AddDownload(add)).await?;
+            let Some(Payload::Added(added)) = reply.payload else {
+                bail!("the daemon did not confirm the download");
             };
-            emit(
-                format,
-                "download.add",
-                data,
-                "Download added successfully.".into(),
-            )
+            ctl.emit("download.add", serde_json::to_value(&added)?, || {
+                let verb = if added.created {
+                    "Added"
+                } else {
+                    "Already added:"
+                };
+                format!(
+                    "{verb} {} ({}) → {}",
+                    added.name, added.gid, added.directory
+                )
+            })
         }
         DownloadCommands::Resolve { url } => {
-            let response = client.request(ApiRequest::ResolveHttpUrl { url }).await?;
-            let data = match response.payload {
-                Some(ApiPayload::ResolvedHttpUrl(v)) => serde_json::to_value(v)?,
-                _ => Value::Null,
+            let reply = ctl.send(Request::ResolveUrl { url }).await?;
+            let Some(Payload::Resolved(resolved)) = reply.payload else {
+                bail!("the daemon did not resolve the link");
             };
-            emit(
-                format,
-                "download.resolve",
-                data,
-                "URL resolved successfully.".into(),
-            )
+            ctl.emit("download.resolve", serde_json::to_value(&resolved)?, || {
+                let mut lines = vec![format!("{:?} link", resolved.kind)];
+                if let Some(bytes) = resolved.total_bytes {
+                    lines.push(format!("Size: {}", units::format_bytes(bytes)));
+                }
+                for candidate in &resolved.candidates {
+                    lines.push(format!("Name ({:?}): {}", candidate.source, candidate.name));
+                }
+                lines.extend(resolved.warning.clone());
+                lines.join("\n")
+            })
         }
         DownloadCommands::List(args) => {
-            let snapshot = client.snapshot().await?;
-            let source = if args.history {
-                &snapshot.history_downloads
-            } else {
-                &snapshot.current_downloads
-            };
-            let items = filter_items(source, &args);
-            emit_items(format, "download.list", items)
-        }
-        DownloadCommands::Show(selector) => show_item(format, client, &selector, false).await,
-        DownloadCommands::Files(selector) => files(format, client, &selector).await,
-        DownloadCommands::Pause { selector, force } => {
-            mutate_selected(
-                format,
-                client,
-                &selector,
-                |gid| ApiRequest::Pause { gid, force },
-                "paused",
+            let snapshot = ctl.snapshot().await?;
+            emit_items(
+                ctl,
+                "download.list",
+                filter(&snapshot.current_downloads, &args),
             )
-            .await
+        }
+        DownloadCommands::Show(selector) => {
+            let snapshot = ctl.snapshot().await?;
+            let item = select(&snapshot, &selector)?;
+            ctl.emit("download.show", serde_json::to_value(item)?, || {
+                human_item(item)
+            })
+        }
+        DownloadCommands::Files(selector) => files(ctl, &selector).await,
+        DownloadCommands::Pause { selector, force } => {
+            ctl.on_download(&selector, |gid| Request::Pause { gid, force }, "paused")
+                .await
         }
         DownloadCommands::Resume(selector) => {
-            mutate_selected(
-                format,
-                client,
-                &selector,
-                |gid| ApiRequest::Resume { gid },
-                "resumed",
-            )
-            .await
+            ctl.on_download(&selector, |gid| Request::Resume { gid }, "resumed")
+                .await
         }
         DownloadCommands::Cancel {
             selector,
@@ -429,284 +388,355 @@ async fn download(format: OutputFormat, client: &Client, command: DownloadComman
             yes,
         } => {
             if delete_files && !yes {
-                bail!("--delete-files requires --yes");
+                bail!(ApiError::invalid("--delete-files needs --yes"));
             }
-            mutate_selected(
-                format,
-                client,
-                &selector,
-                |gid| ApiRequest::Cancel { gid, delete_files },
-                if delete_files {
-                    "cancelled and files deleted"
-                } else {
-                    "cancelled; partial files kept"
-                },
-            )
-            .await
+            let verb = if delete_files {
+                "cancelled and its files deleted"
+            } else {
+                "cancelled; partial files kept"
+            };
+            ctl.on_download(&selector, |gid| Request::Cancel { gid, delete_files }, verb)
+                .await
         }
         DownloadCommands::Wait {
             selector,
             until,
             wait_timeout,
-            interval,
-        } => {
-            wait_download(
-                format,
-                client,
-                selector,
-                &until,
-                parse_duration(&wait_timeout)?,
-                parse_duration(&interval)?,
-            )
-            .await
-        }
+        } => wait(ctl, &selector, &until, parse_duration(&wait_timeout)?).await,
         DownloadCommands::Move { selector, offset } => {
-            mutate_selected(
-                format,
-                client,
+            ctl.on_download(
                 &selector,
-                |gid| ApiRequest::ChangePosition { gid, offset },
+                |gid| Request::MoveDownload { gid, offset },
                 "moved",
             )
             .await
         }
-        DownloadCommands::PauseAll => {
-            simple_mutation(
-                format,
-                client,
-                ApiRequest::PauseAll,
-                "All downloads paused.",
-            )
-            .await
-        }
-        DownloadCommands::ResumeAll => {
-            simple_mutation(
-                format,
-                client,
-                ApiRequest::ResumeAll,
-                "All downloads resumed.",
-            )
-            .await
+        DownloadCommands::Batch { selector, batch } => {
+            let verb = match batch {
+                Some(batch) => format!("moved to batch {batch}"),
+                None => "unassigned from its batch".into(),
+            };
+            ctl.on_download(&selector, |gid| Request::SetBatch { gid, batch }, &verb)
+                .await
         }
     }
 }
 
-fn add_options(args: &AddArgs) -> Result<BTreeMap<String, String>> {
-    let mut out = BTreeMap::new();
-    for header in &args.headers {
-        if !header.contains(':') {
-            bail!("header must use NAME: VALUE form");
-        }
+fn aria2_options(args: &AddArgs) -> Result<BTreeMap<String, String>> {
+    let mut options = BTreeMap::new();
+    if let Some(header) = args.headers.iter().find(|header| !header.contains(':')) {
+        bail!(ApiError::invalid(format!(
+            "header '{header}' must look like 'Name: value'"
+        )));
     }
     if !args.headers.is_empty() {
-        out.insert("header".into(), args.headers.join("\n"));
+        options.insert("header".into(), args.headers.join("\n"));
     }
-    if let Some(v) = &args.referer {
-        out.insert("referer".into(), v.clone());
-    }
-    if let Some(v) = &args.user_agent {
-        out.insert("user-agent".into(), v.clone());
-    }
-    if let Some(v) = &args.checksum {
-        out.insert("checksum".into(), v.clone());
-    }
-    if let Some(v) = args.connections {
-        out.insert("max-connection-per-server".into(), v.to_string());
-    }
-    if let Some(v) = args.split {
-        out.insert("split".into(), v.to_string());
-    }
-    if let Some(v) = &args.max_download_limit {
-        out.insert(
-            "max-download-limit".into(),
-            units::format_limit(units::parse_limit(v)?),
+    let mut set = |key: &str, value: Option<String>| {
+        if let Some(value) = value {
+            options.insert(key.into(), value);
+        }
+    };
+    set("referer", args.referer.clone());
+    set("user-agent", args.user_agent.clone());
+    set("checksum", args.checksum.clone());
+    set(
+        "max-connection-per-server",
+        args.connections.map(|v| v.to_string()),
+    );
+    set("split", args.split.map(|v| v.to_string()));
+    if let Some(limit) = &args.max_download_limit {
+        set(
+            "max-download-limit",
+            Some(Limit::parse(limit)?.bps().unwrap_or(0).to_string()),
         );
-    }
-    if args.paused {
-        out.insert("pause".into(), "true".into());
     }
     for option in &args.aria2_options {
         let (key, value) = option
             .split_once('=')
-            .ok_or_else(|| eyre!("aria2 option must use KEY=VALUE form"))?;
-        if out.insert(key.into(), value.into()).is_some() {
-            bail!("duplicate aria2 option '{key}'");
+            .ok_or_else(|| ApiError::invalid(format!("'{option}' must look like KEY=VALUE")))?;
+        if options.insert(key.into(), value.into()).is_some() {
+            bail!(ApiError::invalid(format!(
+                "aria2 option '{key}' is given twice"
+            )));
         }
     }
-    Ok(out)
+    Ok(options)
 }
 
-async fn queue(format: OutputFormat, client: &Client, command: QueueCommands) -> Result<()> {
-    match command {
-        QueueCommands::List => emit_items(
-            format,
-            "queue.list",
-            client.snapshot().await?.current_downloads,
+async fn files(ctl: &Ctl, selector: &Selector) -> Result<()> {
+    let snapshot = ctl.snapshot().await?;
+    let item = select(&snapshot, selector)?;
+    match snapshot
+        .torrents
+        .downloads
+        .iter()
+        .find(|t| t.gid == item.gid)
+    {
+        Some(torrent) => ctl.emit(
+            "download.files",
+            serde_json::to_value(&torrent.files)?,
+            || {
+                torrent
+                    .files
+                    .iter()
+                    .map(|file| {
+                        let state = if file.included {
+                            "included"
+                        } else {
+                            "skipped "
+                        };
+                        format!(
+                            "{state}  {:>10}  {}",
+                            units::format_bytes(file.length),
+                            file.name
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            },
         ),
-        QueueCommands::Move { selector, offset } => {
-            mutate_selected(
-                format,
-                client,
-                &selector,
-                |gid| ApiRequest::ChangePosition { gid, offset },
-                "moved",
+        None => ctl.emit(
+            "download.files",
+            json!([{ "path": item.primary_path, "total_bytes": item.total_bytes }]),
+            || {
+                item.primary_path
+                    .clone()
+                    .unwrap_or_else(|| "No file path yet.".into())
+            },
+        ),
+    }
+}
+
+async fn wait(ctl: &Ctl, selector: &Selector, until: &str, max: Duration) -> Result<()> {
+    let wanted = until
+        .split(',')
+        .map(|status| status.trim().to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    let started = Instant::now();
+    let mut stream = ctl.client.subscribe().await?;
+    loop {
+        let next = tokio::time::timeout(max.saturating_sub(started.elapsed()), stream.recv()).await;
+        let snapshot = match next {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => bail!(ApiError::unavailable("the daemon went away while waiting")),
+            Err(_) => bail!(ApiError::unavailable(format!(
+                "timed out after {max:?} waiting for the download"
+            ))),
+        };
+        let item = select(&snapshot, selector)?;
+        if wanted.iter().any(|status| status == item.status.as_str()) {
+            return ctl.emit("download.wait", serde_json::to_value(item)?, || {
+                human_item(item)
+            });
+        }
+    }
+}
+
+async fn queue(ctl: &Ctl, command: QueueCommands) -> Result<()> {
+    match command {
+        QueueCommands::List => {
+            let snapshot = ctl.snapshot().await?;
+            ctl.emit("queue.list", serde_json::to_value(&snapshot.queue)?, || {
+                let mut lines = vec![format!(
+                    "{} slot(s); batch in play: {}",
+                    snapshot.queue.slots,
+                    snapshot
+                        .queue
+                        .active_batch
+                        .map_or_else(|| "none".into(), |batch| batch.to_string())
+                )];
+                for batch in &snapshot.queue.batches {
+                    lines.push(format!(
+                        "batch {:>10}: {} running, {} waiting, {} paused, {} held",
+                        batch.target.to_string(),
+                        batch.running,
+                        batch.waiting,
+                        batch.paused,
+                        batch.held
+                    ));
+                }
+                lines.join("\n")
+            })
+        }
+        QueueCommands::Pause => ctl.apply(Request::PauseAll, "Everything paused.").await,
+        QueueCommands::Resume => ctl.apply(Request::ResumeAll, "Everything resumed.").await,
+        QueueCommands::Slots { slots } => {
+            let patch = SettingsPatch {
+                queue_slots: Some(slots),
+                ..Default::default()
+            };
+            ctl.settings(patch, &format!("{slots} download(s) now run at once."))
+                .await
+        }
+        QueueCommands::Hold { batch } => {
+            let target = BatchTarget::of(batch);
+            ctl.apply(
+                Request::HoldBatch { target },
+                &format!("Batch {target} held."),
             )
             .await
         }
-        QueueCommands::Pause => {
-            simple_mutation(format, client, ApiRequest::PauseAll, "Queue paused.").await
-        }
-        QueueCommands::Resume => {
-            simple_mutation(format, client, ApiRequest::ResumeAll, "Queue resumed.").await
+        QueueCommands::Start { batch } => {
+            let target = BatchTarget::of(batch);
+            ctl.apply(
+                Request::StartBatch { target },
+                &format!("Batch {target} started."),
+            )
+            .await
         }
     }
 }
 
-async fn history(format: OutputFormat, client: &Client, command: HistoryCommands) -> Result<()> {
+async fn history(ctl: &Ctl, command: HistoryCommands) -> Result<()> {
     match command {
         HistoryCommands::List(args) => {
-            let s = client.snapshot().await?;
+            let snapshot = ctl.snapshot().await?;
             emit_items(
-                format,
+                ctl,
                 "history.list",
-                filter_items(&s.history_downloads, &args),
+                filter(&snapshot.history_downloads, &args),
             )
         }
-        HistoryCommands::Show(sel) => show_item(format, client, &sel, true).await,
-        HistoryCommands::Remove(sel) => {
-            mutate_selected(
-                format,
-                client,
-                &sel,
-                |gid| ApiRequest::RemoveHistory { gid },
+        HistoryCommands::Show(selector) => {
+            let snapshot = ctl.snapshot().await?;
+            let history = Snapshot {
+                history_downloads: snapshot.history_downloads.clone(),
+                ..Default::default()
+            };
+            let item = select(&history, &selector)?;
+            ctl.emit("history.show", serde_json::to_value(item)?, || {
+                human_item(item)
+            })
+        }
+        HistoryCommands::Remove(selector) => {
+            ctl.on_download(
+                &selector,
+                |gid| Request::RemoveHistory { gid },
                 "removed from history",
             )
             .await
         }
         HistoryCommands::Purge { yes } => {
             if !yes {
-                bail!("history purge requires --yes");
+                bail!(ApiError::invalid("purging history needs --yes"));
             }
-            simple_mutation(format, client, ApiRequest::PurgeHistory, "History purged.").await
+            ctl.apply(Request::PurgeHistory, "History purged.").await
         }
     }
 }
 
-async fn speed(format: OutputFormat, client: &Client, command: SpeedCommands) -> Result<()> {
+/* ------------------------------------------------------------------------ */
+/* Speed and schedule                                                       */
+/* ------------------------------------------------------------------------ */
+
+async fn speed(ctl: &Ctl, command: SpeedCommands) -> Result<()> {
     match command {
         SpeedCommands::Show => {
-            let s = client.snapshot().await?;
-            emit(
-                format,
-                "speed.show",
-                serde_json::to_value(&s.scheduler)?,
+            let scheduler = ctl.snapshot().await?.scheduler;
+            ctl.emit("speed.show", serde_json::to_value(&scheduler)?, || {
                 format!(
-                    "Mode: {:?}\nEffective limit: {}",
-                    s.scheduler.mode,
-                    fmt_limit(s.scheduler.effective_limit_bps)
-                ),
-            )
+                    "Mode: {:?}\nLimit now: {}\nManual limit: {}\nNext change: {}",
+                    scheduler.mode,
+                    limit_text(scheduler.effective_limit_bps),
+                    limit_text(scheduler.manual_limit_bps),
+                    scheduler.next_change_at_local
+                )
+            })
         }
         SpeedCommands::Set { limit } => {
-            simple_mutation(
-                format,
-                client,
-                ApiRequest::SetManualLimit {
-                    limit_bps: units::parse_limit(&limit)?,
-                },
-                "Manual speed limit updated.",
-            )
-            .await
-        }
-        SpeedCommands::Unlimited => {
-            simple_mutation(
-                format,
-                client,
-                ApiRequest::SetManualLimit { limit_bps: None },
-                "Manual speed limit is unlimited.",
+            let limit = Limit::parse(&limit)?;
+            let patch = SettingsPatch {
+                manual_limit: Some(limit),
+                mode: Some(SpeedMode::Manual),
+                ..Default::default()
+            };
+            ctl.settings(
+                patch,
+                &format!("Manual limit set to {}.", limit_text(limit.bps())),
             )
             .await
         }
         SpeedCommands::Mode { mode } => {
-            simple_mutation(
-                format,
-                client,
-                ApiRequest::SetMode {
-                    mode: match mode {
-                        ModeArg::Manual => ManualOrScheduled::Manual,
-                        ModeArg::Scheduled => ManualOrScheduled::Scheduled,
-                    },
-                },
-                "Speed mode updated.",
-            )
-            .await
+            let mode = match mode {
+                ModeArg::Manual => SpeedMode::Manual,
+                ModeArg::Scheduled => SpeedMode::Scheduled,
+            };
+            let patch = SettingsPatch {
+                mode: Some(mode),
+                ..Default::default()
+            };
+            ctl.settings(patch, &format!("Speed mode is now {mode:?}."))
+                .await
         }
         SpeedCommands::Usual { limit } => {
-            simple_mutation(
-                format,
-                client,
-                ApiRequest::SetUsualInternetSpeed {
-                    limit_bps: units::parse_limit(&limit)?,
-                },
-                "Usual internet speed updated.",
-            )
-            .await
+            let patch = SettingsPatch {
+                usual_internet_speed: Some(Limit::parse(&limit)?),
+                ..Default::default()
+            };
+            ctl.settings(patch, "Usual Internet speed updated.").await
         }
     }
 }
 
-async fn schedule(format: OutputFormat, client: &Client, command: ScheduleCommands) -> Result<()> {
-    let scheduler = client.snapshot().await?.scheduler;
-    let plan_for = |day: Option<WeekdayArg>| match day {
-        Some(day) => scheduler
-            .weekly_limits_bps
-            .get(day.index() as usize)
-            .copied()
-            .unwrap_or(scheduler.daily_limits_bps)
-            .to_vec(),
-        None => scheduler.daily_limits_bps.to_vec(),
+async fn schedule(ctl: &Ctl, command: ScheduleCommands) -> Result<()> {
+    let scheduler = ctl.snapshot().await?.scheduler;
+    let day_plan = |day: Option<WeekdayArg>| -> Vec<Option<u64>> {
+        match day {
+            Some(day) => scheduler.weekly_limits_bps.get(day.index()).cloned(),
+            None => Some(scheduler.daily_limits_bps.clone()),
+        }
+        .filter(|plan| plan.len() == 24)
+        .unwrap_or_else(|| vec![None; 24])
     };
-    let set = |limits_bps: Vec<Option<u64>>, day: Option<WeekdayArg>| ApiRequest::SetSchedule {
-        limits_bps,
-        weekday: day.map(WeekdayArg::index),
+    let save_day = |day: Option<WeekdayArg>, limits: Vec<Option<u64>>| {
+        let limits = limits.into_iter().map(Limit::from_bps).collect();
+        match day {
+            Some(day) => SettingsPatch {
+                weekday_schedule: Some(WeekdaySchedule {
+                    weekday: day.index() as u8,
+                    limits,
+                }),
+                ..Default::default()
+            },
+            None => SettingsPatch {
+                daily_schedule: Some(limits),
+                ..Default::default()
+            },
+        }
     };
     match command {
         ScheduleCommands::Show { day } => {
-            let limits = plan_for(day);
-            let weekly = scheduler
-                .weekly_limits_bps
-                .iter()
-                .map(|day| day.to_vec())
-                .collect::<Vec<_>>();
-            emit(
-                format,
+            let limits = day_plan(day);
+            ctl.emit(
                 "schedule.show",
-                json!({"limits_bps":limits,"per_day":scheduler.per_day,"weekly_limits_bps":weekly}),
-                format!(
-                    "Plan: {}\n{}",
-                    if scheduler.per_day {
+                json!({
+                    "limits_bps": limits,
+                    "per_day": scheduler.per_day,
+                    "weekly_limits_bps": scheduler.weekly_limits_bps,
+                }),
+                || {
+                    let plan = if scheduler.per_day {
                         "per day"
                     } else {
                         "every day"
-                    },
-                    limits
+                    };
+                    let hours = limits
                         .iter()
                         .enumerate()
-                        .map(|(h, v)| format!("{h:02}:00  {}", fmt_limit(*v)))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                ),
+                        .map(|(hour, limit)| format!("{hour:02}:00  {}", limit_text(*limit)))
+                        .collect::<Vec<_>>();
+                    format!("Plan: {plan}\n{}", hours.join("\n"))
+                },
             )
         }
-        ScheduleCommands::Set {
-            limits: values,
-            day,
-        } => {
-            let limits = values
+        ScheduleCommands::Set { limits, day } => {
+            let limits = limits
                 .iter()
-                .map(|v| units::parse_limit(v))
+                .map(|value| Limit::parse(value).map(Limit::bps))
                 .collect::<Result<Vec<_>>>()?;
-            simple_mutation(format, client, set(limits, day), "Schedule replaced.").await
+            ctl.settings(save_day(day, limits), "Schedule replaced.")
+                .await
         }
         ScheduleCommands::SetRange {
             from,
@@ -715,209 +745,193 @@ async fn schedule(format: OutputFormat, client: &Client, command: ScheduleComman
             day,
         } => {
             if from > 23 || to > 23 {
-                bail!("hours must be between 0 and 23");
+                bail!(ApiError::invalid("hours must be between 0 and 23"));
             }
-            let mut limits = plan_for(day);
-            let value = units::parse_limit(&limit)?;
-            let mut h = from;
+            let mut limits = day_plan(day);
+            let value = Limit::parse(&limit)?.bps();
+            let mut hour = from;
             loop {
-                if h == to {
-                    break;
-                }
-                limits[h as usize] = value;
-                h = (h + 1) % 24;
-                if h == from {
+                limits[usize::from(hour)] = value;
+                hour = (hour + 1) % 24;
+                if hour == to {
                     break;
                 }
             }
-            simple_mutation(format, client, set(limits, day), "Schedule range updated.").await
+            ctl.settings(save_day(day, limits), "Schedule range updated.")
+                .await
         }
         ScheduleCommands::Clear { day } => {
-            simple_mutation(
-                format,
-                client,
-                set(vec![None; 24], day),
+            ctl.settings(
+                save_day(day, vec![None; 24]),
                 "Schedule cleared to unlimited.",
             )
             .await
         }
         ScheduleCommands::PerDay { state } => {
-            let per_day = state == OnOffArg::On;
-            simple_mutation(
-                format,
-                client,
-                ApiRequest::SetScheduleConfig {
-                    per_day,
-                    daily_bps: scheduler.daily_limits_bps.to_vec(),
-                    weekly_bps: weekly_or_daily(&scheduler),
-                },
-                if per_day {
-                    "Each weekday now follows its own plan."
-                } else {
-                    "Every day now follows the same plan."
-                },
-            )
-            .await
+            let patch = SettingsPatch {
+                schedule_per_day: Some(state.on()),
+                ..Default::default()
+            };
+            let message = if state.on() {
+                "Each weekday now follows its own plan."
+            } else {
+                "Every day now follows the same plan."
+            };
+            ctl.settings(patch, message).await
         }
         ScheduleCommands::Copy { from, to } => {
-            let mut weekly = weekly_or_daily(&scheduler);
-            let source = weekly[from.index() as usize].clone();
+            let mut week = (0..7)
+                .map(|day| {
+                    scheduler
+                        .weekly_limits_bps
+                        .get(day)
+                        .cloned()
+                        .unwrap_or_else(|| scheduler.daily_limits_bps.clone())
+                })
+                .collect::<Vec<_>>();
             for day in to {
-                weekly[day.index() as usize] = source.clone();
+                week[day.index()] = week[from.index()].clone();
             }
-            simple_mutation(
-                format,
-                client,
-                ApiRequest::SetScheduleConfig {
-                    per_day: scheduler.per_day,
-                    daily_bps: scheduler.daily_limits_bps.to_vec(),
-                    weekly_bps: weekly,
-                },
-                "Schedule copied.",
-            )
-            .await
+            let patch = SettingsPatch {
+                weekly_schedule: Some(
+                    week.into_iter()
+                        .map(|day| day.into_iter().map(Limit::from_bps).collect())
+                        .collect(),
+                ),
+                ..Default::default()
+            };
+            ctl.settings(patch, "Schedule copied.").await
         }
     }
 }
 
-/// The stored per-day plan, or seven copies of the every-day plan when a
-/// daemon predating per-day plans did not report one.
-fn weekly_or_daily(
-    scheduler: &crate::daemon::snapshot::SchedulerSnapshot,
-) -> Vec<Vec<Option<u64>>> {
-    if scheduler.weekly_limits_bps.len() == 7 {
-        scheduler
-            .weekly_limits_bps
-            .iter()
-            .map(|day| day.to_vec())
-            .collect()
-    } else {
-        vec![scheduler.daily_limits_bps.to_vec(); 7]
-    }
-}
+/* ------------------------------------------------------------------------ */
+/* Settings                                                                 */
+/* ------------------------------------------------------------------------ */
 
-async fn route(format: OutputFormat, client: &Client, command: RouteCommands) -> Result<()> {
-    let s = client.snapshot().await?;
-    let default = s.routing.default_download_dir.clone();
-    let mut rules = s.routing.rules.clone();
-    match command {
-        RouteCommands::List => emit(
-            format,
-            "route.list",
-            serde_json::to_value(&s.routing)?,
-            format!(
-                "Default: {default}\n{}",
-                rules
+async fn route(ctl: &Ctl, command: RouteCommands) -> Result<()> {
+    let routing = ctl.snapshot().await?.routing;
+    let mut default = routing.default_download_dir.clone();
+    let mut rules = routing.rules.clone();
+    let check = |index: usize, rules: &[RoutingRule]| -> Result<()> {
+        if index >= rules.len() {
+            bail!(ApiError::not_found(format!("there is no rule {index}")));
+        }
+        Ok(())
+    };
+    let message = match command {
+        RouteCommands::List => {
+            return ctl.emit("route.list", serde_json::to_value(&routing)?, || {
+                let mut lines = routing
+                    .rules
                     .iter()
                     .enumerate()
-                    .map(|(i, r)| format!("{i}: {} -> {}", r.pattern, r.directory))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            ),
-        ),
+                    .map(|(index, rule)| format!("{index}: {} → {}", rule.pattern, rule.directory))
+                    .collect::<Vec<_>>();
+                lines.push(format!("otherwise → {}", routing.default_download_dir));
+                lines.join("\n")
+            });
+        }
         RouteCommands::Test { filename } => {
-            let matched = match_rule(&default, &rules, &filename)?;
-            emit(
-                format,
+            let matched = routing::route(&default, &rules, &filename);
+            return ctl.emit(
                 "route.test",
-                json!({"filename":filename,"index":matched.index,"rule":matched.rule,"resolved_directory":matched.resolved_directory}),
-                format!(
-                    "Matched rule {} -> {}",
-                    matched.index,
-                    matched.resolved_directory.display()
-                ),
-            )
+                json!({ "filename": filename, "rule": matched.rule, "directory": matched.directory }),
+                || match matched.rule {
+                    Some(index) => format!("Rule {index} → {}", matched.directory.display()),
+                    None => format!("Default folder → {}", matched.directory.display()),
+                },
+            );
         }
         RouteCommands::SetDefault { directory } => {
-            set_routes(
-                format,
-                client,
-                expand_cli_path(&directory)?,
-                rules,
-                "Default route updated.",
-            )
-            .await
+            default = absolute_path(&directory)?;
+            "Default folder updated."
         }
         RouteCommands::Add {
             pattern,
             directory,
             before,
         } => {
-            let rule = DownloadRoutingRule {
-                pattern,
-                directory: expand_cli_path(&directory)?,
-            };
             let at = before.unwrap_or(rules.len()).min(rules.len());
-            rules.insert(at, rule);
-            set_routes(format, client, default, rules, "Route added.").await
+            rules.insert(
+                at,
+                RoutingRule {
+                    pattern,
+                    directory: absolute_path(&directory)?,
+                },
+            );
+            "Rule added."
         }
         RouteCommands::Update {
             index,
             pattern,
             directory,
         } => {
-            let r = rules
-                .get_mut(index)
-                .ok_or_else(|| eyre!("route index {index} not found"))?;
-            if let Some(v) = pattern {
-                r.pattern = v
+            check(index, &rules)?;
+            if let Some(pattern) = pattern {
+                rules[index].pattern = pattern;
             }
-            if let Some(v) = directory {
-                r.directory = expand_cli_path(&v)?
+            if let Some(directory) = directory {
+                rules[index].directory = absolute_path(&directory)?;
             }
-            set_routes(format, client, default, rules, "Route updated.").await
+            "Rule updated."
         }
         RouteCommands::Remove { index } => {
-            if index >= rules.len() {
-                bail!("route index {index} not found")
-            }
+            check(index, &rules)?;
             rules.remove(index);
-            set_routes(format, client, default, rules, "Route removed.").await
+            "Rule removed."
         }
         RouteCommands::Move { index, offset } => {
-            if index >= rules.len() {
-                bail!("route index {index} not found")
-            }
-            let target = (index as i32 + offset).clamp(0, rules.len() as i32 - 1) as usize;
-            let item = rules.remove(index);
-            rules.insert(target, item);
-            set_routes(format, client, default, rules, "Route moved.").await
+            check(index, &rules)?;
+            let target = (index as i64 + i64::from(offset)).clamp(0, rules.len() as i64 - 1);
+            let rule = rules.remove(index);
+            rules.insert(target as usize, rule);
+            "Rule moved."
         }
-    }
-}
-
-async fn set_routes(
-    format: OutputFormat,
-    client: &Client,
-    default: String,
-    rules: Vec<DownloadRoutingRule>,
-    message: &str,
-) -> Result<()> {
-    simple_mutation(
-        format,
-        client,
-        ApiRequest::SetDownloadRouting {
+    };
+    let patch = SettingsPatch {
+        routing: Some(RoutingPatch {
             default_download_dir: default,
             rules,
-        },
-        message,
-    )
-    .await
+        }),
+        ..Default::default()
+    };
+    ctl.settings(patch, message).await
 }
 
-async fn torrent(format: OutputFormat, client: &Client, command: TorrentCommands) -> Result<()> {
-    let s = client.snapshot().await?;
+async fn torrent(ctl: &Ctl, command: TorrentCommands) -> Result<()> {
+    let snapshot = ctl.snapshot().await?;
     match command {
+        TorrentCommands::Show(selector) => {
+            let item = select(&snapshot, &selector)?;
+            let torrent = snapshot
+                .torrents
+                .downloads
+                .iter()
+                .find(|torrent| torrent.gid == item.gid)
+                .ok_or_else(|| ApiError::invalid(format!("{} is not a torrent", item.name)))?;
+            ctl.emit("torrent.show", serde_json::to_value(torrent)?, || {
+                format!(
+                    "{} ({})\nFiles: {}\nPeers: {} connected, {} seen\nSequential: {}",
+                    torrent.name,
+                    torrent.info_hash,
+                    torrent.files.len(),
+                    torrent.live_peers,
+                    torrent.seen_peers,
+                    torrent.sequential_download
+                )
+            })
+        }
         TorrentCommands::Streaming {
             command: StreamingCommands::Show,
-        } => emit(
-            format,
-            "torrent.streaming.show",
-            serde_json::to_value(&s.torrents)?,
-            format!(
-                "Mode: {:?}\nHead: {} MiB\nTail: {} MiB",
-                s.torrents.mode, s.torrents.head_size_mib, s.torrents.tail_size_mib
-            ),
+        } => ctl.emit(
+            "torrent.streaming",
+            json!({
+                "mode": snapshot.torrents.mode,
+                "head_size_mib": snapshot.torrents.head_size_mib,
+                "tail_size_mib": snapshot.torrents.tail_size_mib,
+            }),
+            || format!("Streaming mode: {:?}", snapshot.torrents.mode),
         ),
         TorrentCommands::Streaming {
             command:
@@ -927,667 +941,447 @@ async fn torrent(format: OutputFormat, client: &Client, command: TorrentCommands
                     tail_mib,
                 },
         } => {
-            simple_mutation(
-                format,
-                client,
-                ApiRequest::SetTorrentStreamingSettings {
-                    mode: match mode {
-                        StreamingModeArg::Off => TorrentStreamingMode::Off,
-                        StreamingModeArg::StartFirst => TorrentStreamingMode::StartFirst,
-                        StreamingModeArg::StartAndEndFirst => {
-                            TorrentStreamingMode::StartAndEndFirst
-                        }
-                    },
+            let mode = match mode {
+                StreamingModeArg::Off => TorrentStreamingMode::Off,
+                StreamingModeArg::StartFirst => TorrentStreamingMode::StartFirst,
+                StreamingModeArg::StartAndEndFirst => TorrentStreamingMode::StartAndEndFirst,
+            };
+            let patch = SettingsPatch {
+                torrent_streaming: Some(TorrentStreamingPatch {
+                    mode,
                     head_size_mib: head_mib,
                     tail_size_mib: tail_mib,
-                },
-                "Torrent streaming settings updated.",
-            )
-            .await
+                }),
+                ..Default::default()
+            };
+            ctl.settings(patch, "Torrent streaming updated.").await
         }
-        TorrentCommands::Show(sel) | TorrentCommands::Files(sel) | TorrentCommands::Peers(sel) => {
-            let item = select(&s.current_downloads, &s.history_downloads, &sel)?;
-            let detail = s
-                .torrents
-                .downloads
-                .iter()
-                .find(|v| v.gid == item.gid)
-                .ok_or_else(|| eyre!("{} is not a torrent", item.gid))?;
-            emit(
-                format,
-                "torrent.show",
-                serde_json::to_value(detail)?,
-                format!(
-                    "{} ({})\nFiles: {}\nPeers: {} live, {} seen",
-                    detail.name,
-                    detail.gid,
-                    detail.files.len(),
-                    detail.live_peers,
-                    detail.seen_peers
+    }
+}
+
+async fn web(ctl: &Ctl, command: WebCommands) -> Result<()> {
+    let web = ctl.snapshot().await?.web_ui;
+    let edit_list = |list: &[String], value: String, add: bool| {
+        let mut list = list.to_vec();
+        list.retain(|item| item != value.trim());
+        if add {
+            list.push(value.trim().to_string());
+        }
+        list
+    };
+    let (patch, message) = match command {
+        WebCommands::Status => {
+            return ctl.emit("web.status", serde_json::to_value(&web)?, || {
+                let mut lines = vec![
+                    format!("Web UI: {:?} {}", web.status, web.url),
+                    format!(
+                        "Tailscale: {}{}",
+                        web.tailscale.state,
+                        web.tailscale
+                            .url
+                            .as_ref()
+                            .map(|url| format!(" — {url}"))
+                            .unwrap_or_default()
+                    ),
+                    format!(
+                        "Allowed: this machine{}{}",
+                        if web.allow_tailnet {
+                            ", your tailnet"
+                        } else {
+                            ""
+                        },
+                        if web.trusted_networks.is_empty() {
+                            String::new()
+                        } else {
+                            format!(", {}", web.trusted_networks.join(", "))
+                        }
+                    ),
+                ];
+                lines.extend(web.last_error.clone());
+                for client in &web.recent_clients {
+                    lines.push(format!(
+                        "  {} {:?} {} {}",
+                        client.ip,
+                        client.kind,
+                        client.device.as_deref().unwrap_or("-"),
+                        client.user.as_deref().unwrap_or("")
+                    ));
+                }
+                lines.join("\n")
+            });
+        }
+        WebCommands::Enable => (
+            WebUiPatch {
+                enabled: Some(true),
+                ..Default::default()
+            },
+            "Web UI enabled.",
+        ),
+        WebCommands::Disable => (
+            WebUiPatch {
+                enabled: Some(false),
+                ..Default::default()
+            },
+            "Web UI disabled.",
+        ),
+        WebCommands::Configure { bind, port } => (
+            WebUiPatch {
+                bind_address: bind,
+                port,
+                ..Default::default()
+            },
+            "Web UI listener updated.",
+        ),
+        WebCommands::Tailnet { state } => (
+            WebUiPatch {
+                allow_tailnet: Some(state.on()),
+                ..Default::default()
+            },
+            if state.on() {
+                "Devices on your tailnet can use the web UI."
+            } else {
+                "Tailnet devices are no longer let in automatically."
+            },
+        ),
+        WebCommands::Trust { network } => (
+            WebUiPatch {
+                trusted_networks: Some(edit_list(&web.trusted_networks, network, true)),
+                ..Default::default()
+            },
+            "Network trusted.",
+        ),
+        WebCommands::Untrust { network } => (
+            WebUiPatch {
+                trusted_networks: Some(edit_list(&web.trusted_networks, network, false)),
+                ..Default::default()
+            },
+            "Network no longer trusted.",
+        ),
+        WebCommands::AllowHost { host } => (
+            WebUiPatch {
+                allowed_hosts: Some(edit_list(&web.allowed_hosts, host, true)),
+                ..Default::default()
+            },
+            "Host name allowed.",
+        ),
+        WebCommands::DisallowHost { host } => (
+            WebUiPatch {
+                allowed_hosts: Some(edit_list(&web.allowed_hosts, host, false)),
+                ..Default::default()
+            },
+            "Host name removed.",
+        ),
+    };
+    let patch = SettingsPatch {
+        web_ui: Some(patch),
+        ..Default::default()
+    };
+    ctl.settings(patch, message).await
+}
+
+async fn webhook(ctl: &Ctl, command: WebhookCommands) -> Result<()> {
+    let set = |url: String, ping_mode, ping_id| SettingsPatch {
+        webhook: Some(WebhookPatch {
+            discord_webhook_url: url,
+            ping_mode,
+            ping_id,
+        }),
+        ..Default::default()
+    };
+    match command {
+        WebhookCommands::Show => {
+            let hooks = ctl.snapshot().await?.webhooks;
+            ctl.emit(
+                "webhook.show",
+                json!({ "enabled": hooks.enabled, "ping_mode": hooks.ping_mode, "ping_id": hooks.ping_id }),
+                || format!(
+                    "Webhook: {}\nMention: {:?}",
+                    if hooks.enabled { "on" } else { "off" },
+                    hooks.ping_mode
                 ),
             )
         }
-    }
-}
-
-async fn web(format: OutputFormat, client: &Client, command: WebCommands) -> Result<()> {
-    let s = client.snapshot().await?;
-    let w = s.web_ui;
-    match command {
-        WebCommands::Status => emit(
-            format,
-            "web.status",
-            serde_json::to_value(&w)?,
-            format!(
-                "Web UI: {:?}\nURL: {}\nPending PINs: {}",
-                w.status,
-                w.url,
-                w.pending_pair_pins.len()
-            ),
-        ),
-        WebCommands::Enable => {
-            set_web(
-                format,
-                client,
-                true,
-                w.bind_address,
-                w.port,
-                w.cookie_days,
-                "Web UI enabled.",
-            )
-            .await
-        }
-        WebCommands::Disable => {
-            set_web(
-                format,
-                client,
-                false,
-                w.bind_address,
-                w.port,
-                w.cookie_days,
-                "Web UI disabled.",
-            )
-            .await
-        }
-        WebCommands::Configure {
-            bind,
-            port,
-            cookie_days,
-        } => {
-            set_web(
-                format,
-                client,
-                w.enabled,
-                bind.unwrap_or(w.bind_address),
-                port.unwrap_or(w.port),
-                cookie_days.unwrap_or(w.cookie_days),
-                "Web UI configuration updated.",
-            )
-            .await
-        }
-        WebCommands::Pairing {
-            command: PairingCommands::List,
-        } => emit(
-            format,
-            "web.pairing.list",
-            json!({"pins":w.pending_pair_pins}),
-            format!(
-                "Pending PINs: {}",
-                if w.pending_pair_pins.is_empty() {
-                    "none".into()
-                } else {
-                    w.pending_pair_pins.join(", ")
-                }
-            ),
-        ),
-        WebCommands::Pairing {
-            command: PairingCommands::Approve { pin },
-        } => {
-            simple_mutation(
-                format,
-                client,
-                ApiRequest::ApproveWebUiPin { pin },
-                "Pairing approved.",
-            )
-            .await
-        }
-        WebCommands::Session {
-            command: SessionCommands::List,
-        } => emit(
-            format,
-            "web.session.list",
-            json!({"active_session_count":w.active_session_count}),
-            format!("Active Web UI sessions: {}", w.active_session_count),
-        ),
-        WebCommands::Session {
-            command: SessionCommands::RevokeAll { yes },
-        } => {
-            if !yes {
-                bail!("revoking all Web UI sessions requires --yes")
-            }
-            simple_mutation(
-                format,
-                client,
-                ApiRequest::RevokeAllWebUiSessions,
-                "Revoked all Web UI sessions.",
-            )
-            .await
-        }
-    }
-}
-async fn set_web(
-    format: OutputFormat,
-    client: &Client,
-    enabled: bool,
-    bind: String,
-    port: u16,
-    cookie_days: u32,
-    msg: &str,
-) -> Result<()> {
-    simple_mutation(
-        format,
-        client,
-        ApiRequest::SetWebUiSettings {
-            enabled,
-            bind_address: bind,
-            port,
-            cookie_days,
-        },
-        msg,
-    )
-    .await
-}
-
-async fn webhook(format: OutputFormat, client: &Client, command: WebhookCommands) -> Result<()> {
-    let w = client.snapshot().await?.webhooks;
-    match command {
-        WebhookCommands::Show => emit(
-            format,
-            "webhook.show",
-            json!({"enabled":w.enabled,"ping_mode":w.ping_mode,"ping_id":w.ping_id,"url_configured":!w.discord_webhook_url.is_empty()}),
-            format!(
-                "Webhook: {}\nPing: {:?}",
-                if w.enabled { "enabled" } else { "disabled" },
-                w.ping_mode
-            ),
-        ),
         WebhookCommands::Configure {
             url,
             ping_mode,
             ping_id,
         } => {
-            simple_mutation(
-                format,
-                client,
-                ApiRequest::SetWebhookSettings {
-                    discord_webhook_url: url,
-                    ping_mode: match ping_mode {
-                        PingModeArg::None => WebhookPingMode::None,
-                        PingModeArg::Everyone => WebhookPingMode::Everyone,
-                        PingModeArg::SpecificId => WebhookPingMode::SpecificId,
-                    },
-                    ping_id,
-                },
-                "Webhook configured.",
-            )
-            .await
+            let ping_mode = match ping_mode {
+                PingModeArg::None => PingMode::None,
+                PingModeArg::Everyone => PingMode::Everyone,
+                PingModeArg::SpecificId => PingMode::SpecificId,
+            };
+            ctl.settings(set(url, ping_mode, ping_id), "Webhook configured.")
+                .await
         }
         WebhookCommands::Disable => {
-            simple_mutation(
-                format,
-                client,
-                ApiRequest::SetWebhookSettings {
-                    discord_webhook_url: String::new(),
-                    ping_mode: WebhookPingMode::None,
-                    ping_id: None,
-                },
+            ctl.settings(
+                set(String::new(), PingMode::None, None),
                 "Webhook disabled.",
             )
             .await
         }
         WebhookCommands::Test => {
-            simple_mutation(
-                format,
-                client,
-                ApiRequest::TriggerWebhookTest,
-                "Test webhook sent.",
-            )
-            .await
+            ctl.apply(Request::TestWebhook, "Test notification sent.")
+                .await
         }
     }
 }
 
-async fn config(format: OutputFormat, client: &Client, command: ConfigCommands) -> Result<()> {
-    let s = client.snapshot().await?;
-    match command {
-        ConfigCommands::Show => emit(
-            format,
-            "config.show",
-            json!({"daemon":s.daemon_status,"scheduler":s.scheduler,"torrents":s.torrents,"routing":s.routing,"webhooks":{"enabled":s.webhooks.enabled,"ping_mode":s.webhooks.ping_mode,"ping_id":s.webhooks.ping_id},"web_ui":s.web_ui}),
-            "Configuration loaded from the daemon. Use --json for the complete redacted view."
-                .into(),
-        ),
-        ConfigCommands::Validate => emit(
-            format,
-            "config.validate",
-            json!({"valid":true,"warnings":s.warnings}),
-            if s.warnings.is_empty() {
-                "Configuration is valid.".into()
-            } else {
-                format!(
-                    "Configuration is valid with warnings: {}",
-                    s.warnings.join("; ")
-                )
-            },
-        ),
-    }
-}
+/* ------------------------------------------------------------------------ */
+/* Helpers                                                                  */
+/* ------------------------------------------------------------------------ */
 
-async fn mutate_selected<F>(
-    format: OutputFormat,
-    client: &Client,
-    selector: &Selector,
-    make: F,
-    verb: &str,
-) -> Result<()>
-where
-    F: FnOnce(String) -> ApiRequest,
-{
-    let s = client.snapshot().await?;
-    let item = select(&s.current_downloads, &s.history_downloads, selector)?;
-    let gid = item.gid.clone();
-    let name = item.name.clone();
-    let response = client.mutate(make(gid.clone())).await?;
-    let download = response.result.and_then(|snapshot| {
-        snapshot
-            .current_downloads
-            .into_iter()
-            .chain(snapshot.history_downloads)
-            .find(|item| item.gid == gid)
-    });
-    emit(
-        format,
-        "download.mutate",
-        json!({"gid":gid,"name":name,"action":verb,"download":download}),
-        format!("{} ({}) {verb}.", name, gid),
-    )
-}
-async fn simple_mutation(
-    format: OutputFormat,
-    client: &Client,
-    request: ApiRequest,
-    human: &str,
-) -> Result<()> {
-    client.mutate(request).await?;
-    emit(format, "mutation", json!({"applied":true}), human.into())
-}
-async fn show_item(
-    format: OutputFormat,
-    client: &Client,
-    selector: &Selector,
-    history_only: bool,
-) -> Result<()> {
-    let s = client.snapshot().await?;
-    let item = if history_only {
-        select(&[], &s.history_downloads, selector)?
-    } else {
-        select(&s.current_downloads, &s.history_downloads, selector)?
-    };
-    emit(
-        format,
-        "download.show",
-        serde_json::to_value(item)?,
-        human_item(item),
-    )
-}
-async fn files(format: OutputFormat, client: &Client, selector: &Selector) -> Result<()> {
-    let s = client.snapshot().await?;
-    let item = select(&s.current_downloads, &s.history_downloads, selector)?;
-    if let Some(t) = s.torrents.downloads.iter().find(|t| t.gid == item.gid) {
-        emit(
-            format,
-            "download.files",
-            serde_json::to_value(&t.files)?,
-            t.files
-                .iter()
-                .map(|f| {
-                    format!(
-                        "{}  {}  {}",
-                        if f.included { "included" } else { "excluded" },
-                        units::format_bytes(f.length),
-                        f.name
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )
-    } else {
-        emit(
-            format,
-            "download.files",
-            json!([{"path":item.primary_path,"total_bytes":item.total_bytes}]),
-            item.primary_path
-                .clone()
-                .unwrap_or_else(|| "No file path reported yet.".into()),
-        )
-    }
-}
-
-async fn wait_download(
-    format: OutputFormat,
-    client: &Client,
-    selector: Selector,
-    until: &str,
-    max: Duration,
-    interval: Duration,
-) -> Result<()> {
-    let wanted = until
-        .split(',')
-        .map(|v| v.trim().to_ascii_lowercase())
-        .collect::<Vec<_>>();
-    let start = Instant::now();
-    loop {
-        let s = client.snapshot().await?;
-        let item = select(&s.current_downloads, &s.history_downloads, &selector)?;
-        let status = format!("{:?}", item.status).to_ascii_lowercase();
-        if wanted.contains(&status) {
-            return emit(
-                format,
-                "download.wait",
-                serde_json::to_value(item)?,
-                human_item(item),
-            );
-        }
-        if start.elapsed() >= max {
-            bail!("timed out waiting for download; last status was {status}")
-        }
-        tokio::time::sleep(interval).await
-    }
-}
-
-fn select<'a>(
-    current: &'a [DownloadItem],
-    history: &'a [DownloadItem],
-    selector: &Selector,
-) -> Result<&'a DownloadItem> {
-    let matches = current
+fn select<'a>(snapshot: &'a Snapshot, selector: &Selector) -> Result<&'a DownloadItem> {
+    let matches = snapshot
+        .current_downloads
         .iter()
-        .chain(history)
-        .filter(|i| {
-            selector.gid.as_ref().is_some_and(|g| &i.gid == g)
-                || selector.name.as_ref().is_some_and(|n| &i.name == n)
+        .chain(&snapshot.history_downloads)
+        .filter(|item| {
+            selector.gid.as_ref().is_some_and(|gid| &item.gid == gid)
+                || selector
+                    .name
+                    .as_ref()
+                    .is_some_and(|name| &item.name == name)
         })
         .collect::<Vec<_>>();
     match matches.as_slice() {
-        [item] => Ok(*item),
-        [] => bail!("download not found"),
-        items => bail!(
-            "selector is ambiguous; matched {} downloads: {}",
+        [item] => Ok(item),
+        [] => bail!(ApiError::not_found("no download matches")),
+        items => bail!(ApiError::invalid(format!(
+            "{} downloads match; use --gid: {}",
             items.len(),
             items
                 .iter()
-                .map(|i| format!("{} ({})", i.name, i.gid))
+                .map(|item| format!("{} ({})", item.name, item.gid))
                 .collect::<Vec<_>>()
                 .join(", ")
-        ),
+        ))),
     }
 }
-fn filter_items(items: &[DownloadItem], args: &ListArgs) -> Vec<DownloadItem> {
+
+fn filter(items: &[DownloadItem], args: &ListArgs) -> Vec<DownloadItem> {
+    let name = args.name.as_ref().map(|name| name.to_lowercase());
     items
         .iter()
-        .filter(|i| {
+        .filter(|item| {
             args.status.is_empty()
                 || args
                     .status
                     .iter()
-                    .any(|s| s.eq_ignore_ascii_case(&format!("{:?}", i.status)))
+                    .any(|status| status.eq_ignore_ascii_case(item.status.as_str()))
         })
-        .filter(|i| {
-            args.name.as_ref().is_none_or(|n| {
-                i.name
-                    .to_ascii_lowercase()
-                    .contains(&n.to_ascii_lowercase())
-            })
+        .filter(|item| {
+            name.as_ref()
+                .is_none_or(|name| item.name.to_lowercase().contains(name))
         })
         .cloned()
         .collect()
 }
 
-fn emit_items(format: OutputFormat, command: &str, items: Vec<DownloadItem>) -> Result<()> {
-    let human = if items.is_empty() {
-        "No downloads matched.".into()
-    } else {
-        items.iter().map(human_item).collect::<Vec<_>>().join("\n")
-    };
-    emit(
-        format,
-        command,
-        json!({"items":items,"count":items.len()}),
-        human,
-    )
-}
-fn emit(format: OutputFormat, command: &str, data: Value, human: String) -> Result<()> {
-    match format {
-        OutputFormat::Human => println!("{human}"),
-        OutputFormat::Json => println!(
-            "{}",
-            serde_json::to_string_pretty(
-                &json!({"api_version":"1","ok":true,"command":command,"data":data})
-            )?
-        ),
-        OutputFormat::Jsonl => println!(
-            "{}",
-            serde_json::to_string(
-                &json!({"api_version":"1","ok":true,"command":command,"data":data})
-            )?
-        ),
-        OutputFormat::Tsv => emit_tsv(&data),
-    }
-    Ok(())
-}
-fn emit_tsv(data: &Value) {
-    match data {
-        Value::Array(values) => {
-            for v in values {
-                println!("{}", scalar_row(v))
-            }
-        }
-        Value::Object(map) if map.get("items").and_then(Value::as_array).is_some() => {
-            for v in map["items"].as_array().unwrap() {
-                println!("{}", scalar_row(v))
-            }
-        }
-        _ => println!("{}", scalar_row(data)),
-    }
-}
-fn scalar_row(v: &Value) -> String {
-    match v {
-        Value::Object(m) => m
-            .values()
-            .filter(|v| !v.is_object() && !v.is_array())
-            .map(|v| {
-                v.as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| v.to_string())
-            })
-            .collect::<Vec<_>>()
-            .join("\t"),
-        _ => v.to_string(),
-    }
-}
-fn human_item(i: &DownloadItem) -> String {
-    let pct = if i.total_bytes == 0 {
-        0.0
-    } else {
-        i.completed_bytes as f64 / i.total_bytes as f64 * 100.0
-    };
-    format!(
-        "{}  {:?}  {:.1}%  {}  {}",
-        i.gid,
-        i.status,
-        pct,
-        units::format_bytes_per_sec(i.download_speed_bps),
-        i.name
-    )
-}
-fn human_status(s: &Snapshot) -> String {
-    format!(
-        "AriaTUI daemon is {:?}\n  Socket:       {}\n  aria2c:       {:?}{}\n  Downloads:    {} active, {} waiting, {} completed\n  Speed:        {}\n  Limit:        {} ({:?})\n  Warnings:     {}",
-        s.aria2_status.lifecycle,
-        s.daemon_status.socket_path,
-        s.aria2_status.lifecycle,
-        s.aria2_status
-            .pid
-            .map(|p| format!(" (pid {p})"))
-            .unwrap_or_default(),
-        s.global.num_active,
-        s.global.num_waiting,
-        s.global.num_stopped,
-        units::format_bytes_per_sec(s.global.download_speed_bps),
-        fmt_limit(s.scheduler.effective_limit_bps),
-        s.scheduler.mode,
-        if s.warnings.is_empty() {
-            "none".into()
+fn emit_items(ctl: &Ctl, command: &str, items: Vec<DownloadItem>) -> Result<()> {
+    let human = || {
+        if items.is_empty() {
+            "No downloads match.".into()
         } else {
-            s.warnings.join("; ")
+            items.iter().map(human_item).collect::<Vec<_>>().join("\n")
         }
+    };
+    let data = json!({ "items": items, "count": items.len() });
+    ctl.emit(command, data, human)
+}
+
+fn print_tsv(data: &Value) {
+    let rows = match data {
+        Value::Array(rows) => rows.as_slice(),
+        Value::Object(map) => match map.get("items").and_then(Value::as_array) {
+            Some(rows) => rows.as_slice(),
+            None => std::slice::from_ref(data),
+        },
+        _ => std::slice::from_ref(data),
+    };
+    for row in rows {
+        let cells = match row {
+            Value::Object(map) => map
+                .values()
+                .filter(|value| !value.is_object() && !value.is_array())
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map_or_else(|| value.to_string(), str::to_owned)
+                })
+                .collect::<Vec<_>>()
+                .join("\t"),
+            other => other.to_string(),
+        };
+        println!("{cells}");
+    }
+}
+
+fn human_item(item: &DownloadItem) -> String {
+    format!(
+        "{}  {:<8}  {:>5.1}%  {:>12}  {}",
+        item.gid,
+        item.status.as_str(),
+        item.progress() * 100.0,
+        units::format_bytes_per_sec(item.download_speed_bps),
+        item.name
     )
 }
-fn status_value(s: &Snapshot) -> Value {
-    json!({"daemon":s.daemon_status,"aria2":s.aria2_status,"global":s.global,"scheduler":s.scheduler,"warnings":s.warnings})
+
+fn status_json(snapshot: &Snapshot) -> Value {
+    json!({
+        "daemon": snapshot.daemon,
+        "aria2": snapshot.aria2,
+        "global": snapshot.global,
+        "scheduler": snapshot.scheduler,
+        "queue": snapshot.queue,
+        "warnings": snapshot.warnings,
+    })
 }
-fn fmt_limit(v: Option<u64>) -> String {
-    v.map(units::format_bytes_per_sec)
-        .unwrap_or_else(|| "unlimited".into())
+
+fn human_status(snapshot: &Snapshot) -> String {
+    let aria2 = &snapshot.aria2;
+    format!(
+        "Daemon:     pid {} ({})\naria2c:     {:?}{}\nDownloads:  {} active, {} waiting, {} in history\n\
+         Speed:      {}\nLimit:      {} ({:?})\nWarnings:   {}",
+        snapshot.daemon.pid,
+        snapshot.daemon.socket_path,
+        aria2.lifecycle,
+        aria2
+            .pid
+            .map(|pid| format!(" (pid {pid})"))
+            .unwrap_or_default(),
+        snapshot.global.num_active,
+        snapshot.global.num_waiting,
+        snapshot.history_downloads.len(),
+        units::format_bytes_per_sec(snapshot.global.download_speed_bps),
+        limit_text(snapshot.scheduler.effective_limit_bps),
+        snapshot.scheduler.mode,
+        join_or_none(&snapshot.warnings),
+    )
 }
-fn expand_cli_path(input: &str) -> Result<String> {
-    let path = if let Some(rest) = input.strip_prefix("~/") {
-        let home = std::env::var_os("HOME").ok_or_else(|| eyre!("HOME is not set"))?;
-        PathBuf::from(home).join(rest)
+
+fn join_or_none(values: &[String]) -> String {
+    if values.is_empty() {
+        "none".into()
     } else {
-        PathBuf::from(input)
-    };
-    let absolute = if path.is_absolute() {
+        values.join("; ")
+    }
+}
+
+fn limit_text(limit: Option<u64>) -> String {
+    limit.map_or_else(|| "unlimited".into(), units::format_bytes_per_sec)
+}
+
+/// Resolve `~/` and relative paths against the caller, since the daemon may
+/// run with a different working directory.
+fn absolute_path(input: &str) -> Result<String> {
+    let path = routing::expand_home(input.trim());
+    let path = if path.is_absolute() {
         path
     } else {
         std::env::current_dir()?.join(path)
     };
-    Ok(absolute.display().to_string())
+    Ok(path.display().to_string())
 }
+
 fn parse_duration(input: &str) -> Result<Duration> {
-    let v = input.trim();
-    let at = v
-        .find(|c: char| !c.is_ascii_digit() && c != '.')
-        .unwrap_or(v.len());
-    let n: f64 = v[..at]
-        .parse()
-        .map_err(|_| eyre!("invalid duration '{input}'"))?;
-    let factor = match v[at..].trim() {
+    let value = input.trim();
+    let split = value
+        .find(|ch: char| !ch.is_ascii_digit() && ch != '.')
+        .unwrap_or(value.len());
+    let invalid = || {
+        ApiError::invalid(format!(
+            "invalid duration '{input}' (try 500ms, 5s, 2m, 1h)"
+        ))
+    };
+    let number: f64 = value[..split].parse().map_err(|_| invalid())?;
+    let unit = match value[split..].trim() {
         "ms" => 0.001,
         "" | "s" => 1.0,
         "m" => 60.0,
         "h" => 3600.0,
-        unit => bail!("unsupported duration unit '{unit}'"),
+        _ => bail!(invalid()),
     };
-    if !n.is_finite() || n < 0.0 {
-        bail!("invalid duration '{input}'")
+    if !number.is_finite() || number < 0.0 {
+        bail!(invalid());
     }
-    Ok(Duration::from_secs_f64(n * factor))
+    Ok(Duration::from_secs_f64(number * unit))
 }
+
 fn capabilities() -> Value {
-    json!({"api_version":"1","output_formats":["human","json","jsonl","tsv"],"commands":["status","doctor","capabilities","schema","events","batch","api","download","queue","history","speed","schedule","route","torrent","web","webhook","config","service"],"features":{"explicit_destination":true,"idempotent_add":true,"event_stream":true,"batch":true,"raw_typed_api":true,"unix_peer_credentials":true,"root_daemon_path_policy":true},"download_add":{"schemes":["http","https","ftp","sftp","magnet"],"curated_options":["header","referer","user-agent","checksum","connections","split","max-download-limit","paused"],"escape_hatch":"--aria2-option KEY=VALUE"}})
-}
-fn schema(command: Option<&str>) -> Value {
-    let input = match command {
-        Some("download.add") => json!({
-            "type":"object",
-            "required":["url"],
-            "properties":{
-                "url":{"type":"string"},
-                "dir":{"type":["string","null"]},
-                "output_name":{"type":["string","null"]},
-                "headers":{"type":"array","items":{"type":"string"}},
-                "referer":{"type":["string","null"]},
-                "user_agent":{"type":["string","null"]},
-                "checksum":{"type":["string","null"]},
-                "connections":{"type":["integer","null"]},
-                "split":{"type":["integer","null"]},
-                "max_download_limit":{"type":["string","null"]},
-                "aria2_options":{"type":"object","additionalProperties":{"type":"string"}},
-                "paused":{"type":"boolean"},
-                "idempotency_key":{"type":["string","null"]}
-            }
-        }),
-        Some("batch") => json!({"type":"array","items":{"$ref":"api-request"}}),
-        Some("api-request") => {
-            json!({"type":"object","required":["method"],"properties":{"method":{"type":"string"},"params":{"type":"object"}}})
-        }
-        _ => Value::Null,
-    };
-    json!({"$schema":"https://json-schema.org/draft/2020-12/schema","command":command,"input":input,"response":{"type":"object","required":["api_version","ok"],"properties":{"api_version":{"const":"1"},"ok":{"type":"boolean"},"command":{"type":"string"},"data":{},"error":{"type":"object"}}},"discovery":"Run `<command> --help` for CLI flags. Known detailed schemas: download.add, batch, api-request."})
+    json!({
+        "api_version": API_VERSION,
+        "output_formats": ["human", "json", "jsonl", "tsv"],
+        "exit_codes": {
+            "0": "ok", "2": "invalid_input", "3": "unavailable",
+            "4": "not_found", "6": "forbidden", "8": "internal",
+        },
+        "download_add": {
+            "schemes": ["http", "https", "ftp", "sftp", "magnet"],
+            "options": ["dir", "output-name", "batch", "header", "referer", "user-agent",
+                        "checksum", "connections", "split", "max-download-limit", "paused",
+                        "aria2-option", "idempotency-key", "dry-run"],
+        },
+        "raw_api": "ariatui api '<request json>' and ariatui batch accept the daemon's Request \
+                    JSON: {\"method\": \"...\", \"params\": {...}}",
+        "event_stream": "ariatui events --format jsonl",
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use clap::CommandFactory;
+
+    use super::*;
+
     #[test]
     fn durations() {
         assert_eq!(parse_duration("2m").unwrap(), Duration::from_secs(120));
+        assert_eq!(parse_duration("250ms").unwrap(), Duration::from_millis(250));
         assert!(parse_duration("tomorrow").is_err());
     }
+
     #[test]
-    fn option_parser() {
+    fn add_options_are_collected() {
         let args = AddArgs {
             url: "https://x/y".into(),
             dir: None,
             output_name: None,
+            batch: None,
             headers: vec!["Accept: x".into()],
             referer: None,
             user_agent: None,
             checksum: None,
             connections: Some(4),
             split: None,
-            max_download_limit: None,
+            max_download_limit: Some("1M".into()),
             aria2_options: vec!["continue=true".into()],
             paused: false,
             dry_run: false,
             idempotency_key: None,
         };
-        let o = add_options(&args).unwrap();
-        assert_eq!(o["max-connection-per-server"], "4");
-        assert_eq!(o["continue"], "true");
+        let options = aria2_options(&args).unwrap();
+        assert_eq!(options["max-connection-per-server"], "4");
+        assert_eq!(options["max-download-limit"], "1048576");
+        assert_eq!(options["continue"], "true");
     }
+
     #[test]
-    fn skill_documents_real_top_level_commands() {
+    fn skill_documents_every_top_level_command() {
         let skill = include_str!("../ariatui-skill.md");
-        let command = Cli::command();
-        for name in [
-            "status",
-            "doctor",
-            "capabilities",
-            "schema",
-            "events",
-            "batch",
-            "api",
-            "download",
-            "queue",
-            "history",
-            "speed",
-            "schedule",
-            "route",
-            "torrent",
-            "web",
-            "webhook",
-            "config",
-            "service",
-        ] {
+        for command in Cli::command().get_subcommands() {
+            let name = command.get_name();
             assert!(
-                command
-                    .get_subcommands()
-                    .any(|item| item.get_name() == name)
+                skill.contains(&format!("ariatui {name}")),
+                "ariatui {name} is undocumented"
             );
-            assert!(skill.contains(&format!("ariatui {name}")));
         }
+    }
+
+    #[test]
+    fn cli_definition_is_consistent() {
+        Cli::command().debug_assert();
     }
 }

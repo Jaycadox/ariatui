@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::daemon::{DownloadItem, DownloadStatus};
+use crate::api::{DownloadItem, DownloadStatus};
 
 // Two time scales let real route/schedule changes through without letting one
 // aria2 sample or TCP burst move the UI substantially.
@@ -16,6 +16,13 @@ const SAMPLE_RETENTION: Duration = Duration::from_secs(120);
 const HISTORY_RETENTION: Duration = Duration::from_secs(180);
 const MAX_RATE_SAMPLES: usize = 45;
 const CHANGE_CONFIRMATION_SAMPLES: u8 = 3;
+/// Byte counters advance in chunks, so a rate measured over a few
+/// milliseconds (two refreshes back to back) is noise, not speed.
+const MIN_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
+/// A byte jump this far beyond the instantaneous rate is aria2 discovering
+/// data already on disk, not transfer.
+const JUMP_FACTOR: f64 = 8.0;
+const JUMP_SLACK_BYTES: f64 = 1024.0 * 1024.0;
 
 #[derive(Debug, Default)]
 pub(crate) struct RollingSpeedTracker {
@@ -131,7 +138,9 @@ impl TransferHistory {
         }
 
         let previous = self.samples.back().copied();
-        if previous.is_none_or(|sample| sample.at != now) {
+        let too_soon = previous
+            .is_some_and(|sample| now.saturating_duration_since(sample.at) < MIN_SAMPLE_INTERVAL);
+        if !too_soon {
             self.samples.push_back(TransferSample {
                 at: now,
                 completed_bytes,
@@ -150,9 +159,18 @@ impl TransferHistory {
             if completed_bytes > previous.completed_bytes {
                 self.last_progress = Some(now);
             }
-            if sample_elapsed > 0.0 {
-                let byte_rate = completed_bytes.saturating_sub(previous.completed_bytes) as f64
-                    / sample_elapsed;
+            let byte_rate =
+                completed_bytes.saturating_sub(previous.completed_bytes) as f64 / sample_elapsed;
+            let jumped = realtime_speed_bps > 0
+                && byte_rate > realtime_speed_bps as f64 * JUMP_FACTOR + JUMP_SLACK_BYTES;
+            if jumped {
+                // Count from here instead.
+                self.samples.clear();
+                self.samples.push_back(TransferSample {
+                    at: now,
+                    completed_bytes,
+                });
+            } else if !too_soon && sample_elapsed > 0.0 {
                 // Byte deltas are authoritative. aria2's instantaneous value is
                 // only used to bridge coarse counters and receives a small vote.
                 let observed = if byte_rate == 0.0 && realtime_speed_bps > 0 {
@@ -420,24 +438,11 @@ mod tests {
             gid: "gid-alpha".into(),
             status: DownloadStatus::Active,
             name: "alpha".into(),
-            primary_path: None,
-            source_uri: None,
-            info_hash: None,
-            num_seeders: None,
-            followed_by: Vec::new(),
-            belongs_to: None,
-            is_metadata_only: false,
             total_bytes: total,
             completed_bytes: completed,
             download_speed_bps: speed,
             realtime_download_speed_bps: speed,
-            upload_speed_bps: 0,
-            eta_seconds: None,
-            connections: None,
-            error_code: None,
-            error_message: None,
-            batch: None,
-            queue_held: false,
+            ..Default::default()
         }
     }
 
@@ -547,6 +552,56 @@ mod tests {
             "smoothed speed was {}",
             items[0].download_speed_bps
         );
+    }
+
+    #[test]
+    fn back_to_back_refreshes_do_not_spike() {
+        let base = Instant::now();
+        let mut tracker = RollingSpeedTracker::default();
+        let mut items = vec![active_item(10_000_000, 0, 200_000)];
+        tracker.refresh(base, &mut items);
+        // A request lands 5 ms later, after aria2 flushed a 100 KB chunk.
+        items[0].completed_bytes = 100_000;
+        items[0].download_speed_bps = 200_000;
+        tracker.refresh(base + Duration::from_millis(5), &mut items);
+        assert!(
+            items[0].download_speed_bps < 400_000,
+            "{}",
+            items[0].download_speed_bps
+        );
+        items[0].completed_bytes = 200_000;
+        items[0].download_speed_bps = 200_000;
+        tracker.refresh(base + Duration::from_secs(1), &mut items);
+        assert!(
+            items[0].download_speed_bps < 400_000,
+            "{}",
+            items[0].download_speed_bps
+        );
+    }
+
+    #[test]
+    fn bytes_found_on_disk_are_not_speed() {
+        let base = Instant::now();
+        let mut tracker = RollingSpeedTracker::default();
+        let mut items = vec![active_item(100_000_000, 0, 100_000)];
+        tracker.refresh(base, &mut items);
+        items[0].completed_bytes = 50_000_000;
+        items[0].download_speed_bps = 100_000;
+        tracker.refresh(base + Duration::from_secs(1), &mut items);
+        assert!(
+            items[0].download_speed_bps < 300_000,
+            "{}",
+            items[0].download_speed_bps
+        );
+        items[0].completed_bytes = 50_100_000;
+        items[0].download_speed_bps = 100_000;
+        tracker.refresh(base + Duration::from_secs(2), &mut items);
+        assert!(
+            items[0].download_speed_bps < 300_000,
+            "{}",
+            items[0].download_speed_bps
+        );
+        assert!(items[0].eta_seconds.unwrap() > 100);
     }
 
     #[test]

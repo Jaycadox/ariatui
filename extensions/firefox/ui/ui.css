@@ -201,9 +201,6 @@ input[type=radio], input[type=checkbox] { accent-color: #fafafa; margin: 0; }
 .menu-item.danger { color: var(--destructive); }
 .menu-sep { height: 1px; margin: 4px -4px; background: var(--border); }
 @keyframes fade { from { opacity: 0; } }
-.pin { display: flex; justify-content: center; gap: 8px; margin: 6px 0; }
-.pin span { display: grid; place-items: center; width: 46px; height: 56px; border: 1px solid var(--border-strong); border-radius: 8px; font: 600 26px var(--mono); }
-.pairing-live { display: flex; align-items: center; justify-content: center; gap: 7px; font-size: 12.5px; }
 .boot { display: grid; place-items: center; align-content: center; min-height: 70vh; color: var(--muted-foreground); gap: 10px; }
 
 /* ======================= extension ======================= */
@@ -258,10 +255,9 @@ html.in-action body { width: 420px; }
 .destination .path { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; direction: rtl; text-align: left; font-size: 11.5px; }
 
 .connect { display: flex; flex-direction: column; gap: 10px; padding: 14px; border: 1px solid var(--border-strong); border-radius: var(--radius); background: #0a0a0a; animation: fade .15s ease-out; }
-.connect.unreachable, .connect.server { border-color: #4a1d1d; }
+.connect.unreachable, .connect.server, .connect.forbidden { border-color: #4a1d1d; }
 .connect.compact { padding: 12px; }
 .connect-title { display: flex; align-items: center; gap: 8px; font-weight: 600; }
-.connect .pin span { width: 40px; height: 50px; font-size: 22px; }
 
 /* ---------- settings ---------- */
 body.settings { min-height: 100vh; }

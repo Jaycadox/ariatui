@@ -1,6 +1,6 @@
 // shadcn/ui-style primitives, hand-built for the no-build runtime.
 import { useEffect, useRef, useState } from "preact/hooks";
-import { html, Icon, parseLimit, toasts, useStore } from "./lib.js";
+import { html, Icon, parseLimit, toasts, useHotkey, useStore } from "./lib.js";
 
 export function Button({ variant = "secondary", size, icon, loading, class: className = "", children, ...props }) {
   const classes = ["btn", `btn-${variant}`, size && `btn-${size}`, !children && (icon || loading) && "btn-icon", className]
@@ -86,18 +86,14 @@ export function SaveState({ status, idle = "Autosaves" }) {
   </span>`;
 }
 
-export function Field({ label, hint, children, status }) {
+export function Field({ label, hint, children }) {
   return html`<label class="field">
     ${label && html`<span class="field-label">${label}${hint && html`<span class="muted">· ${hint}</span>`}</span>`}
     ${children}
-    ${status}
   </label>`;
 }
 
-/**
- * Speed text input with a live parse preview: shows the understood speed
- * (or what's wrong) on every keystroke.
- */
+/** Speed text input that shows the understood speed as you type. */
 export function SpeedInput({ value, onInput, onEnter, placeholder = "10M, 500 KB/s, unlimited", size, autofocus, id }) {
   const parsed = parseLimit(value);
   const ref = useRef();
@@ -114,11 +110,11 @@ export function SpeedInput({ value, onInput, onEnter, placeholder = "10M, 500 KB
   </div>`;
 }
 
-export function speedStatus(value) {
+/** What a typed speed is understood as, or what's wrong with it. */
+export function SpeedStatus({ value }) {
   const parsed = parseLimit(value);
   if (parsed.ok) return html`<${StatusLine} tone="ok" icon="check">Understood as ${parsed.label}</${StatusLine}>`;
-  if (parsed.empty) return html`<${StatusLine}>${parsed.error}</${StatusLine}>`;
-  return html`<${StatusLine} tone="error" icon="alert">${parsed.error}</${StatusLine}>`;
+  return html`<${StatusLine} tone=${parsed.empty ? "" : "error"} icon=${parsed.empty ? null : "alert"}>${parsed.error}</${StatusLine}>`;
 }
 
 /** Number stepper that applies immediately. */
@@ -203,6 +199,31 @@ export function Dialog({ open, onClose, title, desc, children, footer, wide }) {
       ${footer && html`<div class="dialog-foot">${footer}</div>`}
     </div>
   </div>`;
+}
+
+/** Toolbar search field; `/` focuses it, Esc clears it. */
+export function SearchBox({ value, onInput, placeholder, shown, total }) {
+  const ref = useRef();
+  useHotkey("/", () => ref.current?.focus(), []);
+  return html`<div class="input-wrap search">
+    <${Icon} name="search" size=${13} />
+    <input ref=${ref} class="input" type="search" placeholder=${placeholder} value=${value}
+      onInput=${(event) => onInput(event.target.value)} onKeyDown=${(event) => event.key === "Escape" && onInput("")} />
+    <span class="adornment">${value.trim() ? html`<span class="tabular">${shown}/${total}</span>` : html`<${Kbd}>/</${Kbd}>`}</span>
+  </div>`;
+}
+
+export function SortSelect({ sorts, value, onChange }) {
+  return html`<select class="select" style="width:auto" value=${value} onChange=${(event) => onChange(event.target.value)} aria-label="Sort">
+    ${Object.entries(sorts).map(([key, entry]) => html`<option value=${key}>Sort: ${entry.label}</option>`)}
+  </select>`;
+}
+
+/** `text` with the first case-insensitive match of `needle` highlighted. */
+export function Highlight({ text, needle }) {
+  const index = needle ? text.toLowerCase().indexOf(needle) : -1;
+  if (index < 0) return text;
+  return html`${text.slice(0, index)}<mark class="hl">${text.slice(index, index + needle.length)}</mark>${text.slice(index + needle.length)}`;
 }
 
 export function Empty({ icon = "sparkles", title, children }) {

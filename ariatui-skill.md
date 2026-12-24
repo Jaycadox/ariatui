@@ -1,74 +1,75 @@
 # AriaTUI CLI skill
 
-Use the `ariatui` CLI to inspect and control the local AriaTUI download daemon. It is designed for both people and automation. Prefer it over editing `config.toml`, `state.toml`, or aria2 session files directly.
+Use the `ariatui` CLI to inspect and control the local AriaTUI download daemon. Prefer it over editing `config.toml`, `state.toml`, or aria2 session files, which the daemon owns while it runs.
 
-## Golden rules for agents
+## Rules for agents
 
-1. Use `--json` for one-shot commands and `--format jsonl` for streams.
-2. Discover the installed surface with `ariatui capabilities --json` and `ariatui schema --json`.
-3. Select downloads by full `--gid` for mutations. A name selector fails if it is ambiguous.
-4. Give every retried `download add` operation a stable `--idempotency-key`.
-5. Use `download wait` instead of repeatedly polling `download list`.
-6. `download cancel` keeps files unless `--delete-files --yes` is explicitly supplied.
-7. Preview an add with `--dry-run` when choosing a destination or advanced options.
-8. Never parse human output and never modify daemon-owned state files while it is running.
-9. Check the process exit status as well as the structured `ok` field.
+1. Use `--json` for one-shot commands and `--format jsonl` for streams. Never parse human output.
+2. Select downloads by `--gid` for anything that changes them; `--name` fails when ambiguous.
+3. Give every retried `download add` a stable `--idempotency-key`.
+4. Use `download wait` instead of polling `download list`.
+5. `download cancel` keeps files unless `--delete-files --yes` is given.
+6. Check the exit status as well as the `ok` field.
 
 ## Connection and output
 
-The CLI first uses the current user's daemon socket, then `/run/ariatui/daemon.sock`. Override discovery with `--socket PATH` or `ARIATUI_SOCKET`.
+The CLI talks to the current user's daemon over a private Unix socket. Override it with `--socket PATH` or `ARIATUI_SOCKET`. `--timeout` (default `10s`) bounds each daemon request.
 
 ```bash
 ariatui status --json
 ariatui doctor --json
 ariatui capabilities --json
-ariatui schema download.add --json
 ```
 
-Successful JSON output uses this stable envelope:
+Successful JSON output:
 
 ```json
-{"api_version":"1","ok":true,"command":"status","data":{}}
+{"api_version":"2","ok":true,"command":"status","data":{}}
 ```
 
-Errors use an `error.code`, descriptive message, and `retryable` boolean. Useful exit statuses are: `2` invalid CLI input, `3` daemon unavailable, `4` not found, `5` ambiguous/conflict, `6` permission denied, `7` timeout, `8` operation failure, `9` unsupported feature, and `10` partial batch failure.
+Failures print `{"api_version":"2","ok":false,"error":{"code":"...","message":"...","retryable":false}}` and exit with:
+
+| exit | code | meaning |
+|---|---|---|
+| 2 | `invalid_input` | bad arguments, or the daemon rejected the values |
+| 3 | `unavailable` | daemon or aria2 unreachable, or a timeout (retryable) |
+| 4 | `not_found` | no such download or rule |
+| 6 | `forbidden` | the socket belongs to another user |
+| 8 | `internal` | anything else (retryable) |
 
 ## Inspect downloads
 
 ```bash
 ariatui download list --json
 ariatui download list --status active,waiting --name iso --json
-ariatui download list --history --json
+ariatui history list --status error --json
 ariatui download show --gid 2089b05ecca3d829 --json
 ariatui download files --gid 2089b05ecca3d829 --json
-ariatui torrent peers --gid torrent:3 --json
-ariatui torrent files --gid torrent:3 --json
+ariatui torrent show --gid torrent:3 --json
 ```
 
 ## Add downloads
-
-Basic HTTP and magnet downloads:
 
 ```bash
 ariatui download add 'https://example.com/archive.iso' \
   --dir "$HOME/Downloads/ISOs" \
   --output-name archive.iso \
+  --batch 2 \
   --idempotency-key task-482-download-1 \
   --json
 
-ariatui download add 'magnet:?xt=urn:btih:...' \
-  --dir "$HOME/Downloads/Torrents" \
-  --idempotency-key task-482-torrent-1 \
-  --json
+ariatui download add 'magnet:?xt=urn:btih:...' --idempotency-key task-482-torrent-1 --json
 ```
 
-Resolve redirects, suggested filenames, and remote torrent detection before adding:
+Without `--dir`, folder rules pick the destination; without `--output-name`, the server's suggested name is used. The reply's `data` has `gid`, `name`, `directory`, `created` (false when an idempotency key matched), and `download`.
+
+See what a link resolves to (kind, size, filename candidates) before adding:
 
 ```bash
 ariatui download resolve 'https://example.com/latest' --json
 ```
 
-Curated aria2 options:
+Curated aria2 options, plus an escape hatch for the rest (`dir`, `out`, and `pause` are set by their own flags):
 
 ```bash
 ariatui download add "$URL" \
@@ -76,21 +77,10 @@ ariatui download add "$URL" \
   --referer 'https://example.com/' \
   --user-agent 'automation/1.0' \
   --checksum 'sha-256=0123abcd...' \
-  --connections 8 \
-  --split 8 \
-  --max-download-limit '12 MiB/s' \
-  --paused \
-  --idempotency-key task-123 \
-  --json
-```
-
-For an aria2 option without a curated flag, use the documented escape hatch. `dir` and `out` cannot be overridden this way.
-
-```bash
-ariatui download add "$URL" \
-  --aria2-option continue=true \
+  --connections 8 --split 8 \
+  --max-download-limit '12M' \
   --aria2-option auto-file-renaming=false \
-  --dry-run --json
+  --paused --dry-run --json
 ```
 
 ## Control and wait
@@ -99,146 +89,121 @@ ariatui download add "$URL" \
 ariatui download pause --gid "$GID" --json
 ariatui download resume --gid "$GID" --json
 ariatui download move --gid "$GID" --offset -1 --json
-ariatui queue pause --json
-ariatui queue resume --json
+ariatui download batch --gid "$GID" --batch 3 --json
+ariatui download wait --gid "$GID" --until complete,error --wait-timeout 2h --json
 
-ariatui download wait --gid "$GID" \
-  --until complete,error \
-  --wait-timeout 2h \
-  --interval 1s \
-  --json
-```
-
-Safe cancellation and history cleanup:
-
-```bash
 ariatui download cancel --gid "$GID" --json
 ariatui download cancel --gid "$GID" --delete-files --yes --json
 ariatui history remove --gid "$GID" --json
 ariatui history purge --yes --json
 ```
 
+## Queue and batches
+
+Batches run lowest number first; unassigned downloads run after every numbered batch. Only one batch is in play at a time, with `slots` downloads transferring at once.
+
+```bash
+ariatui queue list --json
+ariatui queue slots 4 --json
+ariatui queue hold 2 --json     # keep batch 2 paused until started
+ariatui queue start 2 --json    # run batch 2 now; others wait their turn
+ariatui queue hold --json       # no number: the unassigned batch
+ariatui queue pause --json      # pause everything
+ariatui queue resume --json
+```
+
 ## Events
 
-Events are derived from daemon snapshot changes. JSON output is automatically emitted as JSONL for a stream.
+`events` follows the daemon's live state and prints one line per change: `download.added`, `download.status`, `download.completed`, `download.failed`.
 
 ```bash
 ariatui events --format jsonl
-ariatui events --count 1 --interval 500ms --format jsonl
+ariatui events --count 1 --format jsonl
 ```
-
-Possible event types currently include `download.added`, `download.changed`, `download.completed`, and `download.failed`.
 
 ## Speed and schedules
 
 ```bash
 ariatui speed show --json
-ariatui speed set '10 MiB/s' --json
-ariatui speed unlimited --json
-ariatui speed usual '100 MiB/s' --json
+ariatui speed set 10M --json          # manual limit; switches to manual mode
+ariatui speed set unlimited --json
+ariatui speed usual 100M --json       # your line speed, for ETA projections
 ariatui speed mode scheduled --json
 
 ariatui schedule show --json
-ariatui schedule set-range --from 8 --to 18 --limit '10 MiB/s' --json
+ariatui schedule set-range --from 8 --to 18 --limit 10M --json
 ariatui schedule clear --json
-
-# Separate plans per weekday
 ariatui schedule per-day on --json
 ariatui schedule set-range --day mon --from 9 --to 17 --limit 1M --json
 ariatui schedule copy --from mon --to tue,wed,thu,fri --json
-ariatui schedule show --day sat --json
-ariatui schedule per-day off --json
 ```
 
-`schedule set` accepts exactly 24 comma-separated hourly values. Each value can be a speed or `unlimited`.
+## Folder rules
 
-Without `--day`, `show`, `set`, `set-range`, and `clear` act on the every-day plan. With `--day mon|tue|…|sun` they act on that weekday's plan, which only applies while `per-day` is on. Turning per-day off keeps the weekday plans for later. `schedule show --json` also returns `per_day` and `weekly_limits_bps` (Monday first).
-
-## Routing
-
-Rules are ordered regular expressions. The fallback directory is managed separately.
+Rules are regexes on the file name; the first match wins and the default folder catches the rest.
 
 ```bash
 ariatui route list --json
-ariatui route test 'linux-image.iso' --json
-ariatui route add --pattern '\.(iso|img)$' \
-  --directory "$HOME/Downloads/Images" --before 0 --json
-ariatui route update 0 --directory "$HOME/Downloads/ISOs" --json
+ariatui route test 'Show.S01E01.mkv' --json
+ariatui route add --pattern '\.(mkv|mp4)$' --directory ~/Videos --json
+ariatui route update 0 --directory ~/Media --json
 ariatui route move 1 --offset -1 --json
 ariatui route remove 0 --json
-ariatui route set-default "$HOME/Downloads" --json
+ariatui route set-default ~/Downloads --json
 ```
 
-## Torrent streaming
+## Torrents
 
 ```bash
+ariatui torrent show --gid torrent:3 --json
 ariatui torrent streaming show --json
-ariatui torrent streaming set start-first --head-mib 32 --json
-ariatui torrent streaming set start-and-end-first \
-  --head-mib 32 --tail-mib 4 --json
-ariatui torrent streaming set off --json
+ariatui torrent streaming set start-first --json   # fetch pieces in order for playback
 ```
 
-## Web UI and webhook
+## Web UI and access
+
+The web UI has no passwords. It lets in this machine, devices on your Tailscale network (verified with the local tailscaled), and any networks you trust.
 
 ```bash
-ariatui web status --json
+ariatui web status --json             # listener, Tailscale URL, rules, recent devices
 ariatui web enable --json
-ariatui web configure --bind 127.0.0.1 --port 39123 --cookie-days 30 --json
-ariatui web pairing list --json
-ariatui web pairing approve 1234 --json
-ariatui web session list --json
-ariatui web session revoke-all --yes --json
+ariatui web configure --bind 0.0.0.0 --port 39123 --json
+ariatui web tailnet off --json
+ariatui web trust 192.168.1.0/24 --json
+ariatui web untrust 192.168.1.0/24 --json
+ariatui web allow-host downloads.example.com --json   # for a reverse proxy
+ariatui web disallow-host downloads.example.com --json
 ariatui web disable --json
+```
 
+## Webhooks
+
+```bash
 ariatui webhook show --json
-ariatui webhook configure --url "$DISCORD_WEBHOOK" \
-  --ping-mode specific-id --ping-id 123456789 --json
+ariatui webhook configure --url 'https://discord.com/api/webhooks/...' --ping-mode none --json
 ariatui webhook test --json
 ariatui webhook disable --json
 ```
 
-Webhook URLs are redacted when read back.
+## Raw API
 
-Validate or inspect the daemon's combined effective configuration without reading its files directly:
-
-```bash
-ariatui config show --json
-ariatui config validate --json
-```
-
-## Batch and raw API
-
-Batch input is a JSON array of tagged daemon requests. By default all operations are attempted; use `--stop-on-error` to stop at the first failure.
+`ariatui api` sends one daemon request and `ariatui batch` sends a JSON array of them. Requests look like `{"method": "...", "params": {...}}`; methods include `get_snapshot`, `resolve_url`, `add_download`, `pause`, `resume`, `cancel`, `remove_history`, `move_download`, `set_batch`, `hold_batch`, `start_batch`, `pause_all`, `resume_all`, `purge_history`, `update_settings`, and `test_webhook`. The web UI accepts the same JSON at `POST /api/request`.
 
 ```bash
-ariatui batch --file - --json <<'JSON'
-[
-  {"method":"pause_all"},
-  {"method":"set_manual_limit","params":{"limit_bps":10485760}},
-  {"method":"resume_all"}
-]
-JSON
+ariatui api '{"method":"get_snapshot"}' --json
+ariatui api '{"method":"update_settings","params":{"queue_slots":2,"manual_limit":"5M"}}' --json
+echo '[{"method":"pause_all"},{"method":"resume_all"}]' | ariatui batch --stop-on-error --json
 ```
 
-For a single advanced operation:
+## Daemon and service
 
 ```bash
-ariatui api request '{"method":"get_snapshot"}' --json
+ariatui daemon                       # run in the foreground
+ariatui service install --json       # user unit, enabled and started
+ariatui service install --system     # system unit running as you, starts at boot
+ariatui service restart
+ariatui service status
+ariatui service uninstall
 ```
 
-Raw API calls are version-sensitive. Prefer the normal commands whenever one exists.
-
-## Local root/system daemon policy
-
-There is no PIN, token, or account authentication on the Unix control socket. The daemon obtains the caller UID, GID, PID, and supplementary groups from kernel peer credentials. Any connected local user may alter global settings and control downloads.
-
-Commands that create or delete download files receive additional path checks. A destination must be inside the invoking user's home directory or below a directory writable by that user. Relative CLI paths are made absolute before being sent, symlinks are resolved at the nearest existing ancestor, and `--delete-files` is checked against the affected path.
-
-## Recovery patterns
-
-- `daemon_unavailable`: run `ariatui doctor`; then inspect `ariatui service status`.
-- `ambiguous_selector`: list matches and retry with a full GID.
-- `path_not_permitted`: choose a path under the caller's home or repair directory permissions.
-- `timeout`: retry read-only operations; retry adds only with the same idempotency key.
-- `operation_failed`: inspect the structured message and current download record before retrying.
+`ariatui` with no arguments (or `ariatui ui`) opens the terminal UI.

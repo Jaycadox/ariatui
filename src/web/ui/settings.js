@@ -1,37 +1,43 @@
 // Folders, Torrents, Alerts and Access: every field validates live and saves itself.
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useRef, useState } from "preact/hooks";
 import {
-  html, Icon, act, appState, useStore, useAction, useAutosave, useDraft, usePreview, toast, toastError,
-  formatBytes, formatSpeed, pct, pctLabel, plural, copyText,
+  html, Icon, appState, request, updateSettings, useStore, useAction, useAutosave, useDraft, useLocal, useNow, usePreview,
+  toast, formatBytes, formatSpeed, pct, pctLabel, plural, statusOf, timeAgo, copyText,
 } from "./lib.js";
 import {
-  Button, Badge, Card, CardHead, Dialog, Segmented, SaveState, StatusLine, Switch, Progress, Empty, LiveDot, Spinner, Field,
+  Button, Badge, Card, CardHead, Dialog, Segmented, SaveState, StatusLine, Switch, Progress, Empty, LiveDot, Field,
 } from "./components.js";
-import { statusOf } from "./downloads.js";
 
 /* ---------------- folders ---------------- */
-const SAMPLE_KEY = "ariatui.route.samples";
 const DEFAULT_SAMPLES = "ubuntu-24.04-desktop-amd64.iso\nShow.Name.S01E02.1080p.mkv\nreport.pdf";
 
 export function FoldersPage() {
-  const routing = useStore(appState).routing;
-  const server = { default_download_dir: routing.default_download_dir, rules: routing.rules.filter((rule) => rule.pattern !== "*") };
+  const { routing } = useStore(appState);
+  const server = { default_download_dir: routing.default_download_dir, rules: routing.rules };
   const [draft, setDraft, reset] = useDraft(server);
-  const [samples, setSamples] = useState(() => localStorage.getItem(SAMPLE_KEY) ?? DEFAULT_SAMPLES);
+  const [samples, setSamples] = useLocal("route.samples", DEFAULT_SAMPLES);
   const [drag, setDrag] = useState(null);
   const [drop, setDrop] = useState(null);
   const focusNew = useRef(false);
   const lines = samples.split("\n").map((line) => line.trim()).filter(Boolean);
-  useEffect(() => localStorage.setItem(SAMPLE_KEY, samples), [samples]);
 
   const { data, fresh } = usePreview("rules", { ...draft, samples: lines }, { delay: 160 });
   const errors = (fresh && data?.rule_errors) || [];
-  const problems = errors.filter(Boolean).length + (fresh && data?.fallback?.error ? 1 : 0);
-  const status = useAutosave({ value: draft, saved: server, valid: fresh && problems === 0, save: (value) => act("set_rules", value), delay: 800 });
+  const fallbackError = fresh && data?.fallback?.error;
+  const status = useAutosave({
+    value: draft,
+    saved: server,
+    checking: !fresh,
+    valid: !errors.some(Boolean) && !fallbackError,
+    save: (value) => updateSettings({ routing: value }),
+    delay: 800,
+  });
   const dirty = JSON.stringify(draft) !== JSON.stringify(server);
-  const shownStatus = dirty && !fresh ? { kind: "dirty" } : status;
+  // Sample names per rule index, or "default" for the default folder.
   const matches = {};
-  (data?.samples || []).forEach((sample) => { if (sample.index != null) (matches[sample.index] ||= []).push(sample.name); });
+  for (const sample of data?.samples || []) {
+    if (!sample.error) (matches[sample.rule ?? "default"] ||= []).push(sample.name);
+  }
 
   const update = (index, patch) => setDraft({ ...draft, rules: draft.rules.map((rule, i) => (i === index ? { ...rule, ...patch } : rule)) });
   const remove = (index) => setDraft({ ...draft, rules: draft.rules.filter((_, i) => i !== index) });
@@ -39,9 +45,7 @@ export function FoldersPage() {
   function move(from, to, position) {
     const rules = [...draft.rules];
     const [rule] = rules.splice(from, 1);
-    let index = to > from ? to - 1 : to;
-    if (position === "after") index += 1;
-    rules.splice(index, 0, rule);
+    rules.splice((to > from ? to - 1 : to) + (position === "after" ? 1 : 0), 0, rule);
     setDraft({ ...draft, rules });
   }
 
@@ -49,10 +53,10 @@ export function FoldersPage() {
     <${Card}>
       <${CardHead} title="Folder rules" desc="Files are routed by name before they start. First match wins — drag to reorder.">
         ${dirty && html`<${Button} size="xs" variant="ghost" onClick=${reset}>Discard</${Button}>`}
-        <${SaveState} status=${shownStatus} />
+        <${SaveState} status=${status} />
         <${Button} size="sm" variant="primary" icon="plus" onClick=${add}>Rule</${Button}>
       </${CardHead}>
-      ${draft.rules.length === 0 && html`<div class="card-body muted" style="font-size:12.5px">No rules yet — everything goes to the fallback folder. Rules use regular expressions, e.g. <code>\\.(mkv|mp4)$</code>.</div>`}
+      ${draft.rules.length === 0 && html`<div class="card-body muted" style="font-size:12.5px">No rules yet — everything goes to the default folder. Rules use regular expressions, e.g. <code>\\.(mkv|mp4)$</code>.</div>`}
       ${draft.rules.map((rule, index) => html`<div key=${index}
         class=${`rule-row ${matches[index] ? "match" : ""} ${drag === index ? "dragging" : ""} ${drop?.index === index ? `drop-${drop.position}` : ""}`}
         draggable=${drag === index}
@@ -69,17 +73,17 @@ export function FoldersPage() {
         </div>
         <div class="col" style="gap:0">
           <input class="input input-sm mono" value=${rule.directory} onInput=${(event) => update(index, { directory: event.target.value })} aria-label=${`Rule ${index + 1} folder`} />
-          <span class=${`note ${errors[index] ? "error" : ""}`}>${errors[index] || data?.directories?.[index] || " "}</span>
+          <span class=${`note ${errors[index] ? "error" : ""}`}>${errors[index] || data?.directories?.[index] || " "}</span>
         </div>
         <${Button} size="sm" variant="ghost" class="danger" icon="trash" aria-label=${`Delete rule ${index + 1}`} onClick=${() => remove(index)} />
       </div>`)}
-      <div class=${`rule-row ${matches[draft.rules.length] ? "match" : ""}`} style="border-top:1px solid var(--border)">
+      <div class=${`rule-row ${matches.default ? "match" : ""}`} style="border-top:1px solid var(--border)">
         <span></span><span class="idx">*</span>
         <div class="col" style="gap:0"><span class="muted" style="line-height:26px">Everything else</span></div>
         <div class="col" style="gap:0">
-          <input class=${`input input-sm mono ${data?.fallback?.error ? "invalid" : ""}`} value=${draft.default_download_dir}
-            onInput=${(event) => setDraft({ ...draft, default_download_dir: event.target.value })} aria-label="Fallback folder" />
-          <span class=${`note ${data?.fallback?.error ? "error" : ""}`}>${data?.fallback?.error || data?.fallback?.text || " "}</span>
+          <input class=${`input input-sm mono ${fallbackError ? "invalid" : ""}`} value=${draft.default_download_dir}
+            onInput=${(event) => setDraft({ ...draft, default_download_dir: event.target.value })} aria-label="Default folder" />
+          <span class=${`note ${fallbackError ? "error" : ""}`}>${data?.fallback?.error || data?.fallback?.text || " "}</span>
         </div>
         <span></span>
       </div>
@@ -90,7 +94,8 @@ export function FoldersPage() {
         <textarea class="input mono" rows="4" value=${samples} onInput=${(event) => setSamples(event.target.value)} spellcheck="false" aria-label="Sample filenames"></textarea>
         ${(data?.samples || []).map((sample) => html`<div class="sample">
           <div class="row"><${Icon} name="file" size=${13} /><span class="truncate grow mono">${sample.name}</span>
-            ${sample.error ? html`<${Badge} variant="bad">no match</${Badge}>` : html`<${Badge} class="mono" variant=${sample.fallback ? "" : "ok"}>${sample.fallback ? "fallback" : `rule ${sample.index + 1}`}</${Badge}>`}</div>
+            ${sample.error ? html`<${Badge} variant="bad">error</${Badge}>`
+              : html`<${Badge} class="mono" variant=${sample.rule == null ? "" : "ok"}>${sample.rule == null ? "default" : `rule ${sample.rule + 1}`}</${Badge}>`}</div>
           <div class="row muted"><${Icon} name="folder" size=${12} /><span class="truncate mono" title=${sample.destination}>${sample.error || sample.destination}</span></div>
         </div>`)}
       </div>
@@ -104,24 +109,29 @@ const MODES = [
   { value: "start_first", label: "Sequential" },
   { value: "start_and_end_first", label: "Sequential + tail" },
 ];
+const inMibRange = (value) => Number.isInteger(value) && value >= 1 && value <= 8192;
+
+function MibInput({ value, disabled, onChange }) {
+  return html`<input class=${`input ${inMibRange(value) ? "" : "invalid"}`} style="width:110px" type="number" min="1" max="8192"
+    disabled=${disabled} value=${Number.isNaN(value) ? "" : value}
+    onInput=${(event) => onChange(event.target.value === "" ? NaN : Number(event.target.value))} />`;
+}
 
 export function TorrentsPage() {
-  const torrents = useStore(appState).torrents;
+  const { torrents } = useStore(appState);
   const server = { mode: torrents.mode, head_size_mib: torrents.head_size_mib, tail_size_mib: torrents.tail_size_mib };
   const [draft, setDraft] = useDraft(server);
-  const inRange = (value) => Number.isInteger(value) && value >= 1 && value <= 8192;
-  const valid = inRange(draft.head_size_mib) && inRange(draft.tail_size_mib);
-  const status = useAutosave({ value: draft, saved: server, valid, save: (value) => act("set_torrents", value) });
+  const valid = inMibRange(draft.head_size_mib) && inMibRange(draft.tail_size_mib);
+  const status = useAutosave({ value: draft, saved: server, valid, save: (value) => updateSettings({ torrent_streaming: value }) });
   const explain = {
     off: "New torrents download pieces in whatever order is fastest.",
     start_first: `New torrents read files front to back with a ${draft.head_size_mib || "?"} MiB look-ahead, so media can start playing early.`,
     start_and_end_first: `Like sequential, and the last ${draft.tail_size_mib || "?"} MiB arrives early too — many players read it first.`,
   }[draft.mode];
-  const number = (key) => (event) => setDraft({ ...draft, [key]: event.target.value === "" ? NaN : Number(event.target.value) });
 
   return html`<div class="col" style="gap:10px">
     <${Card}>
-      <${CardHead} title="Streaming priority" desc=${`Applies to new magnets and .torrent links · engine ${torrents.engine}`}><${SaveState} status=${status} /></${CardHead}>
+      <${CardHead} title="Streaming priority" desc="Applies to new magnets and .torrent links"><${SaveState} status=${status} /></${CardHead}>
       <div class="card-body row wrap" style="gap:14px;align-items:flex-start">
         <div class="col">
           <span class="field-label">Mode</span>
@@ -129,12 +139,10 @@ export function TorrentsPage() {
           <${StatusLine} icon="sparkles">${explain}</${StatusLine}>
         </div>
         <${Field} label="Look-ahead" hint="MiB">
-          <input class=${`input ${inRange(draft.head_size_mib) ? "" : "invalid"}`} style="width:110px" type="number" min="1" max="8192"
-            disabled=${draft.mode === "off"} value=${Number.isNaN(draft.head_size_mib) ? "" : draft.head_size_mib} onInput=${number("head_size_mib")} />
+          <${MibInput} value=${draft.head_size_mib} disabled=${draft.mode === "off"} onChange=${(head_size_mib) => setDraft({ ...draft, head_size_mib })} />
         </${Field}>
         <${Field} label="Tail first" hint="MiB">
-          <input class=${`input ${inRange(draft.tail_size_mib) ? "" : "invalid"}`} style="width:110px" type="number" min="1" max="8192"
-            disabled=${draft.mode !== "start_and_end_first"} value=${Number.isNaN(draft.tail_size_mib) ? "" : draft.tail_size_mib} onInput=${number("tail_size_mib")} />
+          <${MibInput} value=${draft.tail_size_mib} disabled=${draft.mode !== "start_and_end_first"} onChange=${(tail_size_mib) => setDraft({ ...draft, tail_size_mib })} />
         </${Field}>
         ${!valid && html`<${StatusLine} tone="error" icon="alert">Sizes must be 1–8192 MiB</${StatusLine}>`}
       </div>
@@ -158,17 +166,28 @@ export function TorrentsPage() {
 }
 
 /* ---------------- alerts ---------------- */
+const MENTIONS = [{ value: "none", label: "Nobody" }, { value: "everyone", label: "@everyone" }, { value: "specific_id", label: "User or role" }];
+
 export function AlertsPage() {
-  const webhooks = useStore(appState).webhooks;
+  const { webhooks } = useStore(appState);
   const server = { discord_webhook_url: webhooks.discord_webhook_url, ping_mode: webhooks.ping_mode, ping_id: webhooks.ping_id || "" };
   const [draft, setDraft] = useDraft(server);
   const [busy, run] = useAction();
-  const { data: latest, loading, fresh } = usePreview("webhook", draft, { delay: 200 });
-  const data = fresh ? latest : null;
-  const valid = !!data && !data.url_error && !data.ping_error;
-  const status = useAutosave({ value: draft, saved: server, valid, save: (value) => act("set_webhooks", value) });
+  const check = usePreview("webhook", draft, { delay: 200 });
+  const data = check.fresh ? check.data : null;
+  const status = useAutosave({
+    value: draft,
+    saved: server,
+    checking: !check.fresh,
+    valid: !data?.url_error && !data?.ping_error,
+    save: (value) => updateSettings({ webhook: { ...value, ping_id: value.ping_id.trim() || null } }),
+  });
   const configured = !!draft.discord_webhook_url.trim();
   const mention = draft.ping_mode === "everyone" ? "@everyone" : draft.ping_mode === "specific_id" && draft.ping_id ? `@${draft.ping_id}` : null;
+  const sendTest = () => run("test", async () => {
+    await request("test_webhook");
+    toast("Test alert sent", { desc: "Check your Discord channel" });
+  });
 
   return html`<div class="settings-grid">
     <${Card}>
@@ -177,17 +196,16 @@ export function AlertsPage() {
       </${CardHead}>
       <div class="card-body col" style="gap:12px">
         <${Field} label="Webhook URL" hint="blank turns alerts off">
-          <input class=${`input mono ${data?.url_error ? "invalid" : configured && fresh ? "valid" : ""}`} placeholder="https://discord.com/api/webhooks/…"
+          <input class=${`input mono ${data?.url_error ? "invalid" : configured && data ? "valid" : ""}`} placeholder="https://discord.com/api/webhooks/…"
             value=${draft.discord_webhook_url} onInput=${(event) => setDraft({ ...draft, discord_webhook_url: event.target.value })} spellcheck="false" />
-          ${loading && configured ? html`<${StatusLine} loading>Checking…</${StatusLine}>`
-            : data?.url_error ? html`<${StatusLine} tone="error" icon="alert">${data.url_error}</${StatusLine}>`
-            : configured ? html`<${StatusLine} tone="ok" icon="check">Looks like a Discord webhook</${StatusLine}>`
-            : html`<${StatusLine}>Alerts are off</${StatusLine}>`}
+          ${!configured ? html`<${StatusLine}>Alerts are off</${StatusLine}>`
+            : !data ? html`<${StatusLine} loading>Checking…</${StatusLine}>`
+            : data.url_error ? html`<${StatusLine} tone="error" icon="alert">${data.url_error}</${StatusLine}>`
+            : html`<${StatusLine} tone="ok" icon="check">Looks like a Discord webhook</${StatusLine}>`}
         </${Field}>
         <div class="row wrap" style="gap:12px;align-items:flex-start">
           <div class="col"><span class="field-label">Mention</span>
-            <${Segmented} label="Mention" value=${draft.ping_mode} onChange=${(ping_mode) => setDraft({ ...draft, ping_mode })}
-              options=${[{ value: "none", label: "Nobody" }, { value: "everyone", label: "@everyone" }, { value: "specific_id", label: "User or role" }]} /></div>
+            <${Segmented} label="Mention" value=${draft.ping_mode} onChange=${(ping_mode) => setDraft({ ...draft, ping_mode })} options=${MENTIONS} /></div>
           ${draft.ping_mode === "specific_id" && html`<${Field} label="User or role ID">
             <input class=${`input mono ${data?.ping_error ? "invalid" : ""}`} style="width:220px" inputmode="numeric" placeholder="123456789012345678" autofocus
               value=${draft.ping_id} onInput=${(event) => setDraft({ ...draft, ping_id: event.target.value })} />
@@ -195,8 +213,7 @@ export function AlertsPage() {
           </${Field}>`}
         </div>
         <div class="row">
-          <${Button} variant="outline" icon="send" disabled=${!configured || status.kind !== "idle"} loading=${busy === "test"}
-            onClick=${() => run("test", () => act("test_webhook").then(() => toast("Test alert sent", { desc: "Check your Discord channel" })))}>Send test</${Button}>
+          <${Button} variant="outline" icon="send" disabled=${!configured || status.kind !== "idle"} loading=${busy === "test"} onClick=${sendTest}>Send test</${Button}>
           ${status.kind !== "idle" && configured && html`<span class="muted" style="font-size:12px">Available once saved</span>`}
         </div>
       </div>
@@ -217,95 +234,184 @@ export function AlertsPage() {
 }
 
 /* ---------------- access ---------------- */
-export function AccessPage() {
-  const web = useStore(appState).web_ui;
-  const server = { enabled: web.enabled, bind_address: web.bind_address, port: web.port, cookie_days: web.cookie_days };
-  const [draft, setDraft, reset] = useDraft(server);
-  const [busy, run] = useAction();
-  const [pin, setPin] = useState("");
-  const [confirmOff, setConfirmOff] = useState(false);
-  const [confirmRevoke, setConfirmRevoke] = useState(false);
-  const { data: latest, loading, fresh } = usePreview("web_ui", { bind_address: draft.bind_address, port: Number(draft.port) || 0, cookie_days: Number(draft.cookie_days) || 0 }, { delay: 150 });
-  const data = fresh ? latest : null;
-  const dirty = JSON.stringify(draft) !== JSON.stringify(server);
-  const valid = !!data && !data.bind_error && !data.port_error && !data.cookie_error;
-  const moving = draft.bind_address !== server.bind_address || Number(draft.port) !== server.port;
+const LOOPBACK = /^(127\.|::1$|localhost$)/i;
+const KIND = {
+  local: { label: "this machine", icon: "monitor" },
+  tailnet: { label: "tailnet", icon: "network" },
+  trusted: { label: "trusted network", icon: "globe" },
+};
 
-  async function approve(value) {
-    await run(`pin-${value}`, () => act("approve_pin", { pin: value }).then(() => { toast(`Approved PIN ${value}`, { desc: "That browser is signing in now" }); setPin(""); }));
-  }
-  useEffect(() => { if (/^\d{4}$/.test(pin)) approve(pin); }, [pin]);
-  async function apply() {
-    if (!draft.enabled) return setConfirmOff(true);
-    await save();
-  }
-  async function save() {
-    await run("save", async () => {
-      const payload = { ...draft, port: Number(draft.port), cookie_days: Number(draft.cookie_days) };
-      await act("set_web_ui", payload);
-      if (moving) toast("Web UI moved", { desc: data.url, duration: 8000, action: { label: "Open", run: () => location.assign(data.url) } });
-      else toast("Access settings saved");
-    });
-  }
+const cleanList = (rows) => rows.map((row) => row.trim()).filter(Boolean);
+
+/** The preview validates only non-blank rows; spread its errors back over every row. */
+function alignErrors(rows, errors = []) {
+  let next = 0;
+  return rows.map((row) => (row.trim() ? errors[next++] ?? null : null));
+}
+
+/** Editable list of short strings with an error under each row. */
+function ListEditor({ values, errors, onChange, placeholder, label, addLabel }) {
+  const focusNew = useRef(false);
+  const set = (index, value) => onChange(values.map((entry, i) => (i === index ? value : entry)));
+  return html`<div class="col" style="gap:6px">
+    ${values.map((value, index) => html`<div class="row" key=${index} style="align-items:flex-start">
+      <div class="col grow" style="gap:2px">
+        <input class=${`input input-sm mono ${errors[index] ? "invalid" : ""}`} value=${value} placeholder=${placeholder} spellcheck="false"
+          aria-label=${`${label} ${index + 1}`} onInput=${(event) => set(index, event.target.value)}
+          ref=${(node) => { if (node && focusNew.current && index === values.length - 1) { node.focus(); focusNew.current = false; } }} />
+        ${errors[index] && html`<span class="status-line error">${errors[index]}</span>`}
+      </div>
+      <${Button} size="sm" variant="ghost" class="danger" icon="trash" aria-label=${`Remove ${label} ${index + 1}`}
+        onClick=${() => onChange(values.filter((_, i) => i !== index))} />
+    </div>`)}
+    <div><${Button} size="xs" variant="outline" icon="plus" onClick=${() => { focusNew.current = true; onChange([...values, ""]); }}>${addLabel}</${Button}></div>
+  </div>`;
+}
+
+function AccessRow({ icon, title, desc, children }) {
+  return html`<div class="access-row">
+    <span class="access-icon"><${Icon} name=${icon} size=${15} /></span>
+    <div class="col grow" style="gap:1px"><strong>${title}</strong>${desc && html`<span class="muted" style="font-size:12px">${desc}</span>`}</div>
+    ${children}
+  </div>`;
+}
+
+export function AccessPage() {
+  const state = useStore(appState);
+  const web = state.web_ui;
+  const listenerServer = { enabled: web.enabled, bind_address: web.bind_address, port: web.port };
+  const accessServer = { allow_tailnet: web.allow_tailnet, trusted_networks: web.trusted_networks, allowed_hosts: web.allowed_hosts };
+  const [listener, setListener, resetListener] = useDraft(listenerServer);
+  const [access, setAccess] = useDraft(accessServer);
+  const [busy, run] = useAction();
+  const [confirmOff, setConfirmOff] = useState(false);
+
+  const accessValue = {
+    allow_tailnet: access.allow_tailnet,
+    trusted_networks: cleanList(access.trusted_networks),
+    allowed_hosts: cleanList(access.allowed_hosts),
+  };
+  const check = usePreview("web_ui", {
+    bind_address: listener.bind_address,
+    port: Number(listener.port) || 0,
+    trusted_networks: accessValue.trusted_networks,
+    allowed_hosts: accessValue.allowed_hosts,
+  }, { delay: 150 });
+  const data = check.fresh ? check.data : null;
+  const networkErrors = alignErrors(access.trusted_networks, data?.network_errors);
+  const hostErrors = alignErrors(access.allowed_hosts, data?.host_errors);
+  const accessStatus = useAutosave({
+    value: accessValue,
+    saved: accessServer,
+    checking: !check.fresh,
+    valid: !networkErrors.some(Boolean) && !hostErrors.some(Boolean),
+    save: (value) => updateSettings({ web_ui: value }),
+  });
+
+  const listenerDirty = JSON.stringify(listener) !== JSON.stringify(listenerServer);
+  const listenerValid = !!data && !data.bind_error && !data.port_error;
+  const moving = listener.bind_address !== web.bind_address || listener.port !== web.port;
+  const saveListener = () => run("listener", async () => {
+    await updateSettings({ web_ui: listener });
+    if (moving) toast("Web UI moved", { desc: data.url, duration: 8000, action: { label: "Open", run: () => location.assign(data.url) } });
+    else toast("Listener saved");
+  });
+
   const tone = web.status === "listening" ? "ok" : web.status === "failed" ? "bad" : "warn";
+  const tailscale = web.tailscale;
+  const onlyLocal = !accessValue.allow_tailnet && accessValue.trusted_networks.length === 0;
+  const loopbackBind = LOOPBACK.test(web.bind_address.trim());
 
   return html`
-    <div class="stat-cards">
-      <${Card} class="stat-card"><small>Status</small><strong><${LiveDot} tone=${tone} pulse=${tone === "ok"} />${web.status}</strong></${Card}>
-      <${Card} class="stat-card"><small>Address</small><strong class="mono truncate" style="font-size:12.5px">${web.url}
-        <${Button} size="xs" variant="ghost" icon="copy" aria-label="Copy address" onClick=${() => copyText(web.url, "Address copied")} /></strong></${Card}>
-      <${Card} class="stat-card"><small>Signed-in browsers</small><strong>${web.active_session_count}
-        ${web.active_session_count > 0 && html`<${Button} size="xs" variant="ghost" class="danger" onClick=${() => setConfirmRevoke(true)}>Sign out all</${Button}>`}</strong></${Card}>
-      <${Card} class="stat-card"><small>Waiting to pair</small><strong>${web.pending_pair_pins.length ? html`<${LiveDot} tone="warn" pulse />` : null}${web.pending_pair_pins.length}</strong></${Card}>
-    </div>
     ${web.last_error && html`<div class="error-banner" style="margin-bottom:10px"><${Icon} name="alert" size=${14} />${web.last_error}</div>`}
     <div class="settings-grid">
-      <${Card}>
-        <${CardHead} title="Listener" desc="Where this interface is reachable">
-          ${dirty && html`<${Button} size="xs" variant="ghost" onClick=${reset}>Discard</${Button}>`}
-          <${Button} size="sm" variant="primary" disabled=${!dirty || !valid} loading=${busy === "save"} onClick=${apply}>Apply</${Button}>
-        </${CardHead}>
-        <div class="card-body col" style="gap:12px">
-          <label class="row" style="cursor:pointer"><${Switch} label="Web UI enabled" checked=${draft.enabled} onChange=${(enabled) => setDraft({ ...draft, enabled })} />
-            <span>Web UI ${draft.enabled ? "enabled" : html`<span style="color:var(--warning)">disabled — this page will stop working</span>`}</span></label>
-          <div class="row wrap" style="gap:10px;align-items:flex-start">
-            <${Field} label="Bind address"><input class=${`input mono ${data?.bind_error ? "invalid" : ""}`} style="width:180px" value=${draft.bind_address}
-              onInput=${(event) => setDraft({ ...draft, bind_address: event.target.value })} />
-              ${data?.bind_error && html`<${StatusLine} tone="error">${data.bind_error}</${StatusLine}>`}</${Field}>
-            <${Field} label="Port"><input class=${`input mono ${data?.port_error ? "invalid" : ""}`} style="width:100px" type="number" min="1" max="65535" value=${draft.port}
-              onInput=${(event) => setDraft({ ...draft, port: event.target.value })} />
-              ${data?.port_error && html`<${StatusLine} tone="error">${data.port_error}</${StatusLine}>`}</${Field}>
-            <${Field} label="Stay signed in" hint="days"><input class=${`input ${data?.cookie_error ? "invalid" : ""}`} style="width:100px" type="number" min="1" max="365" value=${draft.cookie_days}
-              onInput=${(event) => setDraft({ ...draft, cookie_days: event.target.value })} />
-              ${data?.cookie_error && html`<${StatusLine} tone="error">${data.cookie_error}</${StatusLine}>`}</${Field}>
+      <div class="col" style="gap:10px">
+        <${Card}>
+          <${CardHead} title="Listener" desc="The address and port this interface listens on">
+            <span class="row muted" style="font-size:12px"><${LiveDot} tone=${tone} pulse=${tone === "ok"} />${web.status}</span>
+            ${listenerDirty && html`<${Button} size="xs" variant="ghost" onClick=${resetListener}>Discard</${Button}>`}
+            <${Button} size="sm" variant="primary" disabled=${!listenerDirty || !listenerValid} loading=${busy === "listener"}
+              onClick=${() => (listener.enabled ? saveListener() : setConfirmOff(true))}>Apply</${Button}>
+          </${CardHead}>
+          <div class="card-body col" style="gap:12px">
+            <label class="row" style="cursor:pointer"><${Switch} label="Web UI enabled" checked=${listener.enabled} onChange=${(enabled) => setListener({ ...listener, enabled })} />
+              <span>Web UI ${listener.enabled ? "enabled" : html`<span style="color:var(--warning)">disabled — this page will stop working</span>`}</span></label>
+            <div class="row wrap" style="gap:10px;align-items:flex-start">
+              <${Field} label="Bind address"><input class=${`input mono ${data?.bind_error ? "invalid" : ""}`} style="width:180px" value=${listener.bind_address}
+                spellcheck="false" onInput=${(event) => setListener({ ...listener, bind_address: event.target.value })} />
+                ${data?.bind_error && html`<${StatusLine} tone="error">${data.bind_error}</${StatusLine}>`}</${Field}>
+              <${Field} label="Port"><input class=${`input mono ${data?.port_error ? "invalid" : ""}`} style="width:100px" type="number" min="1" max="65535" value=${listener.port}
+                onInput=${(event) => setListener({ ...listener, port: event.target.value === "" ? "" : Number(event.target.value) })} />
+                ${data?.port_error && html`<${StatusLine} tone="error">${data.port_error}</${StatusLine}>`}</${Field}>
+            </div>
+            ${check.loading ? html`<${StatusLine} loading>Checking…</${StatusLine}>`
+              : listenerValid && html`<div class="dest"><${Icon} name="globe" size=${13} /><span class="mono grow truncate">${data.url}</span>
+                ${moving ? html`<${Badge} variant="warn">you'll reconnect here</${Badge}>`
+                  : html`<${Button} size="xs" variant="ghost" icon="copy" aria-label="Copy address" onClick=${() => copyText(data.url, "Address copied")} />`}</div>`}
+            ${LOOPBACK.test(listener.bind_address.trim())
+              ? html`<${StatusLine} icon="shield">Only this machine can reach a loopback address — use 0.0.0.0 for tailnet devices and trusted networks</${StatusLine}>`
+              : html`<${StatusLine} icon="globe">Reachable over the network; only the devices allowed below get in</${StatusLine}>`}
           </div>
-          ${loading ? html`<${StatusLine} loading>Checking…</${StatusLine}>`
-            : valid && html`<div class="dest"><${Icon} name="globe" size=${13} /><span class="mono grow">${data.url}</span>
-              ${moving ? html`<${Badge} variant="warn">you'll reconnect here</${Badge}>` : html`<${Badge}>current</${Badge}>`}</div>`}
-          ${draft.bind_address.trim() === "0.0.0.0" || draft.bind_address.trim() === "::" ? html`<${StatusLine} icon="globe">Reachable from other devices on your network (pairing still required)</${StatusLine}>`
-            : draft.bind_address.trim().startsWith("127.") || draft.bind_address.trim() === "::1" ? html`<${StatusLine} icon="shield">Only reachable from this machine</${StatusLine}>` : null}
-        </div>
-      </${Card}>
-      <${Card}>
-        <${CardHead} title="Pair a browser" desc="New browsers show a 4-digit PIN — approve it here or in the TUI" />
-        ${web.pending_pair_pins.map((value) => html`<div class="pin-row" key=${value}>
-          <${LiveDot} tone="warn" pulse /><span class="pin-digits">${value}</span><span class="muted grow">waiting</span>
-          <${Button} size="sm" variant="primary" icon="check" loading=${busy === `pin-${value}`} onClick=${() => approve(value)}>Approve</${Button}>
-        </div>`)}
-        <div class="card-body col" style="gap:6px">
-          <${Field} label="Approve by PIN" hint="approves as soon as 4 digits are typed">
-            <input class="input mono" style="width:140px;letter-spacing:.3em" inputmode="numeric" maxLength="4" placeholder="••••" value=${pin}
-              onInput=${(event) => setPin(event.target.value.replace(/\D/g, "").slice(0, 4))} />
-          </${Field}>
-          ${busy?.startsWith("pin-") && html`<${StatusLine} loading>Approving…</${StatusLine}>`}
-          ${!web.pending_pair_pins.length && html`<${StatusLine} icon="clock">No browsers are waiting right now — new requests appear here live</${StatusLine}>`}
-        </div>
-      </${Card}>
+        </${Card}>
+
+        <${Card}>
+          <${CardHead} title="Who can connect" desc="Everyone else gets a “not allowed” page"><${SaveState} status=${accessStatus} /></${CardHead}>
+          <${AccessRow} icon="monitor" title="This machine" desc="Browsers and tools on this computer"><${Badge}>always</${Badge}></${AccessRow}>
+          <${AccessRow} icon="network" title="Devices on your tailnet"
+            desc=${tailscale.running ? `Tailscale ${tailscale.state.toLowerCase()}${tailscale.dns_name ? ` · ${tailscale.dns_name}` : ""}` : `Tailscale not available here${tailscale.state ? ` (${tailscale.state})` : ""}`}>
+            <${Switch} label="Allow devices on your tailnet" checked=${access.allow_tailnet} onChange=${(allow_tailnet) => setAccess({ ...access, allow_tailnet })} />
+          </${AccessRow}>
+          ${access.allow_tailnet && html`<div class="card-body tight col" style="gap:6px;border-bottom:1px solid var(--border)">
+            ${tailscale.url
+              ? html`<div class="dest"><${Icon} name="network" size=${13} /><span class="mono grow truncate" title=${tailscale.url}>${tailscale.url}</span>
+                  <${Button} size="xs" variant="ghost" icon="copy" aria-label="Copy tailnet address" onClick=${() => copyText(tailscale.url, "Tailnet address copied")} /></div>
+                <${StatusLine}>Open this address on your other devices</${StatusLine}>`
+              : html`<${StatusLine} tone="warn" icon="alert">${tailscale.running ? "No tailnet address yet" : "Start Tailscale on this machine to let tailnet devices in"}</${StatusLine}>`}
+          </div>`}
+          <div class="card-body col" style="gap:8px">
+            <div class="col" style="gap:2px"><strong>Trusted networks</strong>
+              <span class="muted" style="font-size:12px">Any device in these ranges can connect, e.g. <code>192.168.1.0/24</code>. Only add networks you control.</span></div>
+            <${ListEditor} values=${access.trusted_networks} errors=${networkErrors} placeholder="192.168.1.0/24" label="Network" addLabel="Add network"
+              onChange=${(trusted_networks) => setAccess({ ...access, trusted_networks })} />
+            <details class="advanced" open=${access.allowed_hosts.length > 0}>
+              <summary>Allowed host names</summary>
+              <div class="col" style="gap:8px;margin-top:8px">
+                <span class="muted" style="font-size:12px">Extra names this server answers to, for a reverse proxy or custom DNS. Its own addresses and tailnet name always work.</span>
+                <${ListEditor} values=${access.allowed_hosts} errors=${hostErrors} placeholder="aria.example.home" label="Host" addLabel="Add host"
+                  onChange=${(allowed_hosts) => setAccess({ ...access, allowed_hosts })} />
+              </div>
+            </details>
+            ${onlyLocal && html`<${StatusLine} tone="warn" icon="alert">Only this machine can connect right now</${StatusLine}>`}
+            ${!onlyLocal && loopbackBind && html`<${StatusLine} tone="warn" icon="alert">The listener is on ${web.bind_address}, so other devices can't reach it yet</${StatusLine}>`}
+          </div>
+        </${Card}>
+      </div>
+      <${RecentDevices} clients=${web.recent_clients} viewer=${state.client} />
     </div>
     <${Dialog} open=${confirmOff} onClose=${() => setConfirmOff(false)} title="Turn off the web UI?" desc="This page stops working right away. Re-enable it from the TUI or with “ariatui web enable”."
       footer=${html`<${Button} variant="ghost" onClick=${() => setConfirmOff(false)}>Cancel</${Button}>
-        <${Button} variant="destructive" onClick=${() => { setConfirmOff(false); save(); }}>Turn off</${Button}>`} />
-    <${Dialog} open=${confirmRevoke} onClose=${() => setConfirmRevoke(false)} title="Sign out every browser?" desc="Including this one. Each browser will need a new PIN."
-      footer=${html`<${Button} variant="ghost" onClick=${() => setConfirmRevoke(false)}>Cancel</${Button}>
-        <${Button} variant="destructive" loading=${busy === "revoke"} onClick=${() => run("revoke", () => act("revoke_sessions"))}>Sign out all</${Button}>`} />`;
+        <${Button} variant="destructive" onClick=${() => { setConfirmOff(false); saveListener(); }}>Turn off</${Button}>`} />`;
+}
+
+function RecentDevices({ clients, viewer }) {
+  const now = useNow(30000);
+  const isViewer = (client) => viewer && client.ip === viewer.ip;
+  return html`<${Card}>
+    <${CardHead} title="Recent devices"
+      desc=${viewer ? `You're on ${viewer.device || viewer.ip} · ${KIND[viewer.kind]?.label || viewer.kind}` : "Devices that used the web UI lately"} />
+    ${clients.length === 0
+      ? html`<${Empty} icon="monitor" title="No devices yet">Devices show up here once they open the web UI.</${Empty}>`
+      : clients.map((client) => {
+          const kind = KIND[client.kind] || { label: client.kind, icon: "globe" };
+          const details = [client.user, client.device && client.ip, kind.label].filter(Boolean).join(" · ");
+          return html`<div class=${`access-row ${isViewer(client) ? "you" : ""}`} key=${`${client.ip}-${client.kind}`}>
+            <span class="access-icon"><${Icon} name=${kind.icon} size=${15} /></span>
+            <div class="col grow" style="gap:1px">
+              <span class="row"><strong class="truncate">${client.device || client.ip}</strong>${isViewer(client) && html`<${Badge} variant="ok">you</${Badge}>`}</span>
+              <span class="muted truncate" style="font-size:12px">${details}</span>
+            </div>
+            <span class="muted tabular" style="font-size:12px;white-space:nowrap">${timeAgo(client.last_seen_unix, now)}</span>
+          </div>`;
+        })}
+  </${Card}>`;
 }

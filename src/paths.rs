@@ -1,27 +1,29 @@
 use std::{
     fs,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
 use color_eyre::eyre::{Context, Result, eyre};
 use directories::ProjectDirs;
 
+/// Where every file AriaTUI reads or writes lives.
 #[derive(Debug, Clone)]
 pub struct AppPaths {
     pub config_dir: PathBuf,
     pub state_dir: PathBuf,
+    /// Per-boot files: the socket and the daemon lock. Private to the user.
     pub runtime_dir: PathBuf,
     pub config_file: PathBuf,
     pub state_file: PathBuf,
     pub socket_path: PathBuf,
-    pub daemon_marker_file: PathBuf,
-    pub snapshot_cache_file: PathBuf,
+    /// Held (flock) by the running daemon; contains its pid and build.
+    pub daemon_lock_file: PathBuf,
     pub history_file: PathBuf,
     pub torrent_session_dir: PathBuf,
     pub aria2_session_file: PathBuf,
     pub retry_state_file: PathBuf,
     pub queue_state_file: PathBuf,
-    pub user_service_dir: PathBuf,
     pub user_service_file: PathBuf,
     pub system_service_file: PathBuf,
 }
@@ -29,100 +31,59 @@ pub struct AppPaths {
 impl AppPaths {
     pub fn discover() -> Result<Self> {
         let dirs = ProjectDirs::from("dev", "jayphen", "ariatui")
-            .ok_or_else(|| eyre!("failed to determine XDG directories"))?;
+            .ok_or_else(|| eyre!("failed to determine XDG directories (is HOME set?)"))?;
         let config_dir = dirs.config_dir().to_path_buf();
         let state_dir = dirs
             .state_dir()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| dirs.data_local_dir().join("state"));
-        let runtime_dir = if unsafe { libc::geteuid() } == 0 {
-            PathBuf::from("/run/ariatui")
-        } else {
-            std::env::var_os("XDG_RUNTIME_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| state_dir.clone())
-                .join("ariatui")
-        };
-        let config_file = config_dir.join("config.toml");
-        let state_file = state_dir.join("state.toml");
-        let socket_path = runtime_dir.join("daemon.sock");
-        let daemon_marker_file = runtime_dir.join(".daemon");
-        let snapshot_cache_file = runtime_dir.join(".snapshot");
-        let history_file = state_dir.join("history.json");
-        let torrent_session_dir = state_dir.join("rqbit-session");
-        let aria2_session_file = state_dir.join("aria2.session");
-        let retry_state_file = state_dir.join("retry-state.json");
-        let queue_state_file = state_dir.join("queue-state.json");
-        let user_service_dir = config_dir
+        let runtime_dir = dirs
+            .runtime_dir()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| state_dir.join("run"));
+        let user_service_file = config_dir
             .parent()
-            .map(|base| base.join("systemd/user"))
-            .unwrap_or_else(|| {
-                dirs.config_local_dir()
-                    .parent()
-                    .map(|base| base.join("systemd/user"))
-                    .unwrap_or_else(|| config_dir.join("systemd/user"))
-            });
-        let user_service_file = user_service_dir.join("ariatui-daemon.service");
-        let system_service_file = PathBuf::from("/etc/systemd/system/ariatui-daemon.service");
-
-        Ok(Self {
+            .unwrap_or(&config_dir)
+            .join("systemd/user/ariatui-daemon.service");
+        Ok(Self::layout(
             config_dir,
             state_dir,
             runtime_dir,
-            config_file,
-            state_file,
-            socket_path,
-            daemon_marker_file,
-            snapshot_cache_file,
-            history_file,
-            torrent_session_dir,
-            aria2_session_file,
-            retry_state_file,
-            queue_state_file,
-            user_service_dir,
             user_service_file,
-            system_service_file,
-        })
+        ))
+    }
+
+    fn layout(
+        config_dir: PathBuf,
+        state_dir: PathBuf,
+        runtime_dir: PathBuf,
+        user_service_file: PathBuf,
+    ) -> Self {
+        Self {
+            config_file: config_dir.join("config.toml"),
+            state_file: state_dir.join("state.toml"),
+            socket_path: runtime_dir.join("daemon.sock"),
+            daemon_lock_file: runtime_dir.join("daemon.lock"),
+            history_file: state_dir.join("history.json"),
+            torrent_session_dir: state_dir.join("rqbit-session"),
+            aria2_session_file: state_dir.join("aria2.session"),
+            retry_state_file: state_dir.join("retry-state.json"),
+            queue_state_file: state_dir.join("queue-state.json"),
+            user_service_file,
+            system_service_file: PathBuf::from("/etc/systemd/system/ariatui-daemon.service"),
+            config_dir,
+            state_dir,
+            runtime_dir,
+        }
     }
 
     pub fn ensure_dirs(&self) -> Result<()> {
-        for dir in [
-            &self.config_dir,
-            &self.state_dir,
-            &self.runtime_dir,
-            &self.user_service_dir,
-        ] {
+        for dir in [&self.config_dir, &self.state_dir, &self.runtime_dir] {
             fs::create_dir_all(dir)
                 .wrap_err_with(|| format!("failed to create {}", dir.display()))?;
         }
-        if unsafe { libc::geteuid() } == 0 && self.runtime_dir == Path::new("/run/ariatui") {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&self.runtime_dir, fs::Permissions::from_mode(0o755))?;
-        }
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn discovers_expected_files() {
-        let paths = AppPaths::discover().expect("paths");
-        assert!(paths.config_file.ends_with("config.toml"));
-        assert!(paths.state_file.ends_with("state.toml"));
-        assert!(paths.socket_path.ends_with("daemon.sock"));
-        assert!(paths.daemon_marker_file.ends_with(".daemon"));
-        assert!(paths.snapshot_cache_file.ends_with(".snapshot"));
-        assert!(paths.retry_state_file.ends_with("retry-state.json"));
-        assert!(paths.history_file.ends_with("history.json"));
-        assert!(paths.torrent_session_dir.ends_with("rqbit-session"));
-        assert!(paths.queue_state_file.ends_with("queue-state.json"));
-        assert!(
-            paths
-                .user_service_file
-                .ends_with("systemd/user/ariatui-daemon.service")
-        );
+        // The socket lives here; nobody else needs to list or traverse it.
+        fs::set_permissions(&self.runtime_dir, fs::Permissions::from_mode(0o700))
+            .wrap_err_with(|| format!("failed to secure {}", self.runtime_dir.display()))
     }
 }

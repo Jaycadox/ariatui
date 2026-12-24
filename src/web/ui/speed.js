@@ -1,10 +1,10 @@
 // Speed: mode, manual/usual limits, and the weekly schedule painter + profile chart.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
-  html, Icon, act, appState, useStore, useAction, useAutosave, useDraft, toast, toastError,
+  html, Icon, appState, updateSettings, useStore, useAction, useAutosave, useDraft, toast, toastError,
   formatCap, formatSpeed, formatLimit, shortLimit, parseLimit, DAYS, DAYS_LONG, hh, plural,
 } from "./lib.js";
-import { Button, Card, CardHead, Popover, MenuItem, Segmented, SaveState, SpeedInput, speedStatus, Kbd } from "./components.js";
+import { Button, Card, CardHead, Popover, MenuItem, Segmented, SaveState, SpeedInput, SpeedStatus, Kbd } from "./components.js";
 
 /* ---------- color: one blue ramp, dark = slow cap, light = fast cap ---------- */
 // Sequential steps 600 → 100 of the blue ramp; the darkest step still clears 2:1 on black.
@@ -17,7 +17,7 @@ const mix = (a, b, t) => {
   return `rgb(${pa.map((v, i) => Math.round(v + (pb[i] - v) * t)).join(",")})`;
 };
 const level = (bps) => Math.max(0, Math.min(1, (Math.log2(Math.max(bps, 1)) - LOW) / (HIGH - LOW)));
-export function capColor(bps) {
+function capColor(bps) {
   const position = level(bps) * (RAMP.length - 1);
   const index = Math.min(RAMP.length - 2, Math.floor(position));
   return mix(RAMP[index], RAMP[index + 1], position - index);
@@ -42,7 +42,7 @@ function runs(values) {
 export function SpeedPage() {
   const state = useStore(appState);
   const scheduler = state.scheduler;
-  const [busy, run] = useAction();
+  const [, run] = useAction();
   const scheduled = scheduler.mode === "scheduled";
   const planName = scheduler.per_day ? `${DAYS_LONG[scheduler.current_weekday]}’s plan` : "the every-day plan";
   const next = scheduler.next_change_at_local === "none" ? "No changes ahead" : `Next change ${scheduler.next_change_at_local}`;
@@ -51,7 +51,7 @@ export function SpeedPage() {
       <${Card} class="now-card">
         <${CardHead} title="Right now" desc=${scheduled ? `Following ${planName}` : "Manual limit — schedule paused"}>
           <${Segmented} size="sm" label="Speed mode" value=${scheduler.mode}
-            onChange=${(mode) => run("mode", () => act("set_mode", { mode }).then(() => toast(mode === "scheduled" ? "Following the schedule" : "Manual limit in effect")))}
+            onChange=${(mode) => run("mode", () => updateSettings({ mode }).then(() => toast(mode === "scheduled" ? "Following the schedule" : "Manual limit in effect")))}
             options=${[{ value: "scheduled", label: "Schedule", icon: "calendar" }, { value: "manual", label: "Manual", icon: "gauge" }]} />
         </${CardHead}>
         <div class="card-body row" style="gap:16px;align-items:flex-end">
@@ -66,22 +66,22 @@ export function SpeedPage() {
           </div>
         </div>
       </${Card}>
-      <${LimitCard} title="Manual limit" desc="Used whenever Manual mode is on" action="set_manual" bps=${scheduler.manual_limit_bps}
-        extra=${!scheduled ? html`<span class="badge ok">in effect</span>` : null} />
-      <${LimitCard} title="Your usual connection speed" desc="Makes scheduled ETAs realistic" action="set_usual" bps=${scheduler.usual_internet_speed_bps} />
+      <${LimitCard} title="Manual limit" desc="Used whenever Manual mode is on" field="manual_limit" bps=${scheduler.manual_limit_bps}
+        extra=${!scheduled && html`<span class="badge ok">in effect</span>`} />
+      <${LimitCard} title="Your usual connection speed" desc="Makes scheduled ETAs realistic" field="usual_internet_speed" bps=${scheduler.usual_internet_speed_bps} />
     </div>
     <${ScheduleEditor} />`;
 }
 
 /** A speed setting that previews what you type and saves itself. */
-function LimitCard({ title, desc, action, bps, extra }) {
+function LimitCard({ title, desc, field, bps, extra }) {
   const [draft, setDraft] = useDraft(formatLimit(bps));
   const parsed = parseLimit(draft);
   const status = useAutosave({
     value: parsed.ok ? parsed.bps : draft,
     saved: bps,
     valid: parsed.ok,
-    save: () => act(action, { value: draft }),
+    save: (value) => updateSettings({ [field]: value }),
   });
   return html`<${Card}>
     <${CardHead} title=${title} desc=${desc}>${extra}<${SaveState} status=${status} /></${CardHead}>
@@ -91,7 +91,7 @@ function LimitCard({ title, desc, action, bps, extra }) {
         ${PRESETS.map((preset) => html`<button type="button" class=${`brush ${parsed.ok && parsed.bps === preset ? "on" : ""}`}
           onClick=${() => setDraft(formatLimit(preset))}>${preset == null ? "∞ Unlimited" : shortLimit(preset)}</button>`)}
       </div>
-      ${speedStatus(draft)}
+      <${SpeedStatus} value=${draft} />
     </div>
   </${Card}>`;
 }
@@ -121,7 +121,7 @@ function useSchedulePlan() {
     flight.current.busy = true;
     setStatus({ kind: "saving" });
     try {
-      await act("set_schedule", { per_day: next.per_day, daily: next.daily, weekly: next.weekly });
+      await updateSettings({ schedule_per_day: next.per_day, daily_schedule: next.daily, weekly_schedule: next.weekly });
       setStatus({ kind: "saved" });
       setTimeout(() => setStatus((current) => (current.kind === "saved" ? { kind: "idle" } : current)), 1600);
     } catch (error) {
@@ -203,8 +203,7 @@ function ScheduleEditor() {
       const values = row === -1 ? next.daily : next.weekly[row];
       for (let hour = range.hours[0]; hour <= range.hours[1]; hour += 1) values[hour] = brush;
     }
-    const before = JSON.stringify(plan);
-    if (JSON.stringify(next) !== before) commit(next);
+    if (JSON.stringify(next) !== JSON.stringify(plan)) commit(next);
   }
 
   function cellAt(event) {
@@ -275,9 +274,7 @@ function ScheduleEditor() {
     const next = clone(plan);
     if (command === "clear") (row === -1 ? next.daily : next.weekly[row]).fill(null);
     if (command === "fill") (row === -1 ? next.daily : next.weekly[row]).fill(brush);
-    if (command === "every-day") {
-      next.daily = [...plan.weekly[row]];
-    }
+    if (command === "every-day") next.daily = [...plan.weekly[row]];
     commit(next);
     if (command === "every-day") toast(`${DAYS_LONG[row]} is now the every-day plan`);
   }

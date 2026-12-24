@@ -5,10 +5,9 @@
 export const DEFAULT_BASE_URL = "http://127.0.0.1:39123";
 const REMOTES_KEY = "remotes";
 const PREFS_KEY = "prefs";
-const AUTH_COOKIE = "ariatui_auth";
 const REQUEST_TIMEOUT_MS = 15000;
 
-export const DEFAULT_PREFS = {
+const DEFAULT_PREFS = {
   default_remote_id: "local",
   notify: true,
   quick_send: false,
@@ -19,7 +18,6 @@ const LOCAL_REMOTE = {
   label: "Local",
   base_url: DEFAULT_BASE_URL,
   default_batch: null,
-  token: null,
   created_at: 0,
 };
 
@@ -105,15 +103,8 @@ export async function saveRemote(input) {
     default_batch: normalizeBatch(input.default_batch),
     created_at: existing ? existing.created_at : Date.now(),
   };
-  // A token belongs to the server that issued it.
-  if (existing && existing.base_url !== base_url) next.token = null;
   await writeRemotes(remotes.filter((remote) => remote.id !== next.id).concat(next));
   return next;
-}
-
-export async function updateRemote(id, patch) {
-  const remotes = await getRemotes();
-  await writeRemotes(remotes.map((remote) => (remote.id === id ? { ...remote, ...patch } : remote)));
 }
 
 export async function deleteRemote(id) {
@@ -128,12 +119,12 @@ export async function deleteRemote(id) {
 /* ---------------- host access ---------------- */
 
 /** Match patterns can't name a port, so access covers every port on the host. */
-export function originPattern(remote) {
+function originPattern(remote) {
   const url = new URL(remote.base_url);
   return `${url.protocol}//${url.hostname}/*`;
 }
 
-export async function hasHostAccess(remote) {
+async function hasHostAccess(remote) {
   try {
     return await browser.permissions.contains({ origins: [originPattern(remote)] });
   } catch (_) {
@@ -148,184 +139,76 @@ export function requestHostAccess(remote) {
 
 /* ---------------- API client ---------------- */
 
-export class ApiError extends Error {
+class ApiError extends Error {
   constructor(kind, message, status = 0) {
     super(message);
-    this.kind = kind; // "access" | "auth" | "unreachable" | "server"
+    this.kind = kind; // "access" | "forbidden" | "unreachable" | "server"
     this.status = status;
   }
 }
 
 /**
- * The browser's own web UI session cookie, if this browser is signed into
- * the remote. The cookie value is the same token the API accepts.
+ * One JSON request. AriaTUI decides access by where the request comes from
+ * (this machine, the tailnet, or a trusted network), so no credentials are sent.
  */
-async function cookieToken(remote) {
-  const query = { url: `${remote.base_url}/`, name: AUTH_COOKIE };
-  let stores = [{ id: undefined }];
-  try {
-    stores = await browser.cookies.getAllCookieStores();
-  } catch (_) {}
-  for (const store of stores) {
-    const scoped = store.id ? { ...query, storeId: store.id } : query;
-    let cookies = [];
-    try {
-      // `firstPartyDomain: null` keeps this working with first-party isolation
-      // (LibreWolf, resistFingerprinting); plain Firefox rejects it on older builds.
-      cookies = await browser.cookies.getAll({ ...scoped, firstPartyDomain: null });
-    } catch (_) {
-      try {
-        cookies = await browser.cookies.getAll(scoped);
-      } catch (_) {}
-    }
-    const found = cookies.find((cookie) => cookie.value);
-    if (found) return found.value;
+async function api(remote, path, body) {
+  if (!(await hasHostAccess(remote))) {
+    throw new ApiError("access", `Firefox needs permission to talk to ${new URL(remote.base_url).host}.`);
   }
-  return null;
-}
-
-/** Tokens to try, best first: the extension's own pairing, then the browser session. */
-async function candidateTokens(remote) {
-  const tokens = [];
-  if (remote.token) tokens.push(remote.token);
-  const cookie = await cookieToken(remote).catch(() => null);
-  if (cookie && cookie !== remote.token) tokens.push(cookie);
-  return tokens;
-}
-
-const workingToken = new Map();
-
-async function rawFetch(remote, path, { method = "GET", body, token, signal } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-  signal?.addEventListener("abort", () => controller.abort(), { once: true });
-  const headers = { Accept: "application/json" };
-  if (body !== undefined) headers["Content-Type"] = "application/json";
-  if (token) headers.Authorization = `Bearer ${token}`;
+  let response;
   try {
-    return await fetch(`${remote.base_url}${path}`, {
-      method,
-      headers,
+    response = await fetch(`${remote.base_url}${path}`, {
+      method: body === undefined ? "GET" : "POST",
+      headers: body === undefined ? { Accept: "application/json" } : { Accept: "application/json", "Content-Type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
       credentials: "omit",
       cache: "no-store",
       signal: controller.signal,
     });
-  } catch (error) {
-    if (signal?.aborted) throw error;
+  } catch (_) {
     throw new ApiError("unreachable", `Can't reach ${remote.label} at ${remote.base_url}.`);
   } finally {
     clearTimeout(timer);
   }
+  const data = await response.json().catch(() => null);
+  if (response.ok) return data;
+  const message = data?.error?.message;
+  if (response.status === 403) {
+    throw new ApiError("forbidden", message || `${remote.label} doesn't allow this device.`, 403);
+  }
+  throw new ApiError("server", message || `${remote.label} answered ${response.status}.`, response.status);
 }
 
-/** One authenticated JSON request, trying each known token. */
-export async function api(remote, path, options = {}) {
-  if (!(await hasHostAccess(remote))) {
-    throw new ApiError("access", `Firefox needs permission to talk to ${new URL(remote.base_url).host}.`);
-  }
-  // The token that worked last time goes first, skipping the cookie lookup,
-  // unless it was a pairing token the user has since forgotten.
-  let cached = workingToken.get(remote.id);
-  if (cached && cached.paired && cached.token !== remote.token) {
-    workingToken.delete(remote.id);
-    cached = null;
-  }
-  cached = cached?.token;
-  let response = cached ? await rawFetch(remote, path, { ...options, token: cached }) : null;
-  if (!response || response.status === 401) {
-    workingToken.delete(remote.id);
-    const tokens = (await candidateTokens(remote)).filter((token) => token !== cached);
-    for (const token of tokens.length ? tokens : [null]) {
-      response = await rawFetch(remote, path, { ...options, token });
-      if (response.status !== 401) {
-        if (token) workingToken.set(remote.id, { token, paired: token === remote.token });
-        break;
-      }
-    }
-  }
-  if (response.status === 401) {
-    throw new ApiError("auth", `Not signed in to ${remote.label}.`, 401);
-  }
-  if (response.status === 204) return null;
-  let data = null;
-  try {
-    data = await response.json();
-  } catch (_) {}
-  if (!response.ok) {
-    throw new ApiError("server", data?.error || `${remote.label} answered ${response.status}.`, response.status);
-  }
-  return data;
+export const preview = (remote, type, fields = {}) => api(remote, "/api/preview", { type, ...fields });
+
+/** A daemon request; resolves to its payload. */
+export async function request(remote, method, params) {
+  const reply = await api(remote, "/api/request", params === undefined ? { method } : { method, params });
+  return reply.payload;
 }
 
-export const preview = (remote, type, body = {}, options = {}) =>
-  api(remote, "/api/ui/preview", { method: "POST", body: { type, ...body }, ...options });
+/** `{ data }` or `{ error: { kind, message } }`, so results can cross messaging and be awaited twice. */
+export function settle(promise) {
+  return promise.then(
+    (data) => ({ data }),
+    (error) => ({ error: { kind: error instanceof ApiError ? error.kind : "server", message: error?.message || String(error) } }),
+  );
+}
 
-export const action = (remote, type, body = {}) =>
-  api(remote, "/api/ui/action", { method: "POST", body: { type, ...body } });
-
-/** "ok" | "auth" | "access" | "unreachable", for status dots. */
+/** Connection status for a remote: `{ kind: "ok", client }` or `{ kind, message }`. */
 export async function checkRemote(remote) {
-  try {
-    await api(remote, "/api/session");
-    return "ok";
-  } catch (error) {
-    return error instanceof ApiError ? error.kind : "unreachable";
-  }
+  const result = await settle(api(remote, "/api/whoami"));
+  return result.error ? result.error : { kind: "ok", client: result.data };
 }
 
-/* ---------------- pairing ---------------- */
-
-/**
- * Asks the remote for a PIN and resolves once someone approves it in the
- * terminal UI or web UI. `onPin` receives `{ pin, expiresAt }`.
- */
-export async function pair(remote, { onPin, signal }) {
-  if (!(await hasHostAccess(remote))) {
-    throw new ApiError("access", `Firefox needs permission to talk to ${new URL(remote.base_url).host}.`);
-  }
-  for (;;) {
-    const created = await rawFetch(remote, "/api/pairings", { method: "POST", signal });
-    if (!created.ok) throw new ApiError("server", `${remote.label} refused to pair (${created.status}).`);
-    const { request_id, pin, expires_in_secs } = await created.json();
-    onPin({ pin, expiresAt: Date.now() + expires_in_secs * 1000 });
-    for (;;) {
-      await sleep(1000, signal);
-      let status;
-      try {
-        const response = await rawFetch(remote, `/api/pairings/${encodeURIComponent(request_id)}`, { signal });
-        status = await response.json();
-      } catch (error) {
-        if (signal?.aborted) throw error;
-        continue;
-      }
-      if (status.status === "approved") {
-        await updateRemote(remote.id, { token: status.auth_token });
-        workingToken.set(remote.id, { token: status.auth_token, paired: true });
-        return status.auth_token;
-      }
-      if (status.status === "expired") break;
-    }
-  }
-}
-
-/** Revokes the extension's own session on the remote and drops it locally. */
-export async function forgetPairing(remote) {
-  if (remote.token) {
-    await rawFetch(remote, "/api/session", { method: "DELETE", token: remote.token }).catch(() => {});
-  }
-  workingToken.delete(remote.id);
-  await updateRemote(remote.id, { token: null });
-}
-
-function sleep(ms, signal) {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(resolve, ms);
-    signal?.addEventListener("abort", () => {
-      clearTimeout(timer);
-      reject(new DOMException("Aborted", "AbortError"));
-    }, { once: true });
-  });
+/** "this machine", "tailnet · laptop", "trusted network". */
+export function describeClient(client) {
+  if (!client) return "";
+  if (client.kind === "local") return "this machine";
+  if (client.kind === "tailnet") return client.device ? `tailnet · ${client.device}` : "tailnet";
+  return "trusted network";
 }
 
 /* ---------------- filename heuristics ---------------- */
@@ -402,7 +285,7 @@ function safeDecode(value) {
 }
 
 /** Makes any candidate safe to save: one path segment, no control characters. */
-export function sanitizeFilename(value) {
+function sanitizeFilename(value) {
   let name = String(value || "")
     .replace(/[\u0000-\u001f\u007f]/g, "")
     .replace(/[\\/]+/g, "-")
@@ -494,21 +377,20 @@ function localCandidates({ url, linkText }) {
 }
 
 /**
- * Ranks every filename the link, the page, and the server suggest. The first
- * entry is the best guess; the rest are alternatives worth offering.
+ * Ranks every filename the link, its text, and the server's candidates
+ * suggest. The first entry is the best guess; the rest are alternatives.
  */
-export function rankFilenames({ url, linkText, server }) {
+export function rankFilenames({ url, linkText, resolved }) {
   const found = localCandidates({ url, linkText });
-  if (server) {
-    if (server.remote_filename) found.push({ name: server.remote_filename, source: "server", score: 100 });
-    if (server.redirect_filename) {
-      const name = server.redirect_filename;
-      found.push({ name: safeDecode(name), source: "redirect", score: isGeneric(name) ? 10 : hasExtension(name) ? 80 : 34 });
-    }
+  for (const { name, source } of resolved?.candidates || []) {
+    if (source === "server") found.push({ name, source: "server", score: 100 });
+    else if (source === "magnet") found.push({ name, source: "torrent name", score: 90 });
+    else if (source === "redirect") found.push({ name: safeDecode(name), source: "redirect", score: isGeneric(name) ? 10 : hasExtension(name) ? 80 : 34 });
+    else found.push({ name: safeDecode(name), source: "address", score: isGeneric(name) ? 8 : hasExtension(name) ? 72 : 30 });
   }
 
   // A content type fills in a missing extension: "Annual report" → "Annual report.pdf".
-  const typeExtension = TYPE_EXTENSIONS[String(server?.content_type || "").split(";")[0].trim().toLowerCase()];
+  const typeExtension = TYPE_EXTENSIONS[String(resolved?.content_type || "").split(";")[0].trim().toLowerCase()];
   const known = found.find((entry) => hasExtension(entry.name) && entry.score >= 60);
   const fallbackExtension = typeExtension ? `.${typeExtension}` : known ? splitExtension(known.name)[1] : "";
 

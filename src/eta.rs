@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 
 use chrono::{DateTime, Datelike, Duration, Local, Timelike};
 
-use crate::daemon::{DownloadItem, DownloadStatus, QueueBatchTarget, Snapshot};
-use crate::state::ManualOrScheduled;
+use crate::api::{BatchTarget, DownloadItem, DownloadStatus, Snapshot};
+use crate::state::SpeedMode;
 
 const HORIZON_SECONDS: u64 = 24 * 365 * 3600;
 const PEER_NAME_LIMIT: usize = 3;
@@ -41,7 +41,7 @@ pub(crate) enum ProjectionPhaseEnd {
 struct SimDownload {
     gid: String,
     name: String,
-    batch: QueueBatchTarget,
+    batch: BatchTarget,
     remaining_bytes: f64,
     weight: f64,
     was_active: bool,
@@ -117,7 +117,7 @@ pub(crate) fn project_scheduled_eta(
     snapshot: &Snapshot,
     item: &DownloadItem,
 ) -> Option<ScheduledEtaProjection> {
-    if snapshot.scheduler.mode != ManualOrScheduled::Scheduled {
+    if snapshot.scheduler.mode != SpeedMode::Scheduled {
         return None;
     }
     let selected_remaining = remaining_bytes(item)?;
@@ -158,7 +158,7 @@ pub(crate) fn project_scheduled_eta(
             Some(SimDownload {
                 gid: candidate.gid.clone(),
                 name: candidate.name.clone(),
-                batch: QueueBatchTarget::of(candidate.batch),
+                batch: BatchTarget::of(candidate.batch),
                 remaining_bytes: remaining_bytes(candidate)? as f64,
                 weight: if candidate.status == DownloadStatus::Active
                     && candidate.download_speed_bps > 0
@@ -319,7 +319,7 @@ fn remaining_bytes(item: &DownloadItem) -> Option<u64> {
     item.total_bytes.checked_sub(item.completed_bytes)
 }
 
-fn projected_batch_order(snapshot: &Snapshot, downloads: &[SimDownload]) -> Vec<QueueBatchTarget> {
+fn projected_batch_order(snapshot: &Snapshot, downloads: &[SimDownload]) -> Vec<BatchTarget> {
     let mut batches = downloads
         .iter()
         .map(|download| download.batch)
@@ -335,7 +335,7 @@ fn projected_batch_order(snapshot: &Snapshot, downloads: &[SimDownload]) -> Vec<
     batches
 }
 
-fn running_indexes(downloads: &[SimDownload], batch: QueueBatchTarget, slots: usize) -> Vec<usize> {
+fn running_indexes(downloads: &[SimDownload], batch: BatchTarget, slots: usize) -> Vec<usize> {
     let mut candidates = downloads
         .iter()
         .enumerate()
@@ -384,8 +384,7 @@ mod tests {
     use chrono::{Local, TimeZone};
 
     use super::*;
-    use crate::daemon::snapshot::{QueueSnapshot, SchedulerSnapshot, Snapshot};
-    use crate::state::CancelBehaviorPreference;
+    use crate::api::{QueueSnapshot, SchedulerSnapshot, Snapshot};
 
     fn item(
         name: &str,
@@ -399,24 +398,12 @@ mod tests {
             gid: format!("gid-{name}"),
             status,
             name: name.into(),
-            primary_path: None,
-            source_uri: None,
-            info_hash: None,
-            num_seeders: None,
-            followed_by: Vec::new(),
-            belongs_to: None,
-            is_metadata_only: false,
             total_bytes: remaining,
-            completed_bytes: 0,
             download_speed_bps: speed,
             realtime_download_speed_bps: speed,
-            upload_speed_bps: 0,
-            eta_seconds: None,
-            connections: None,
-            error_code: None,
-            error_message: None,
             batch,
             queue_held: held,
+            ..Default::default()
         }
     }
 
@@ -425,34 +412,26 @@ mod tests {
         usual: Option<u64>,
         schedule: [Option<u64>; 24],
         slots: u8,
-        active_batch: Option<QueueBatchTarget>,
+        active_batch: Option<BatchTarget>,
         downloads: Vec<DownloadItem>,
     ) -> Snapshot {
-        let mut snapshot = Snapshot::empty(
-            "socket".into(),
-            "state".into(),
-            "config".into(),
-            "exe".into(),
-            "build".into(),
-        );
-        snapshot.scheduler = SchedulerSnapshot {
-            mode: ManualOrScheduled::Scheduled,
-            manual_limit_bps: None,
-            usual_internet_speed_bps: usual,
-            schedule_limits_bps: schedule,
-            effective_limit_bps: effective_limit,
-            current_hour: 0,
-            next_change_at_local: "00:00".into(),
-            remembered_cancel_behavior: CancelBehaviorPreference::Ask,
-            ..SchedulerSnapshot::default()
-        };
-        snapshot.queue = QueueSnapshot {
-            slots,
-            active_batch,
-            ..QueueSnapshot::default()
-        };
-        snapshot.current_downloads = downloads;
-        snapshot
+        Snapshot {
+            scheduler: SchedulerSnapshot {
+                mode: SpeedMode::Scheduled,
+                usual_internet_speed_bps: usual,
+                today_limits_bps: schedule.to_vec(),
+                daily_limits_bps: schedule.to_vec(),
+                effective_limit_bps: effective_limit,
+                ..SchedulerSnapshot::default()
+            },
+            queue: QueueSnapshot {
+                slots,
+                active_batch,
+                ..QueueSnapshot::default()
+            },
+            current_downloads: downloads,
+            ..Snapshot::default()
+        }
     }
 
     #[test]
@@ -466,7 +445,7 @@ mod tests {
             None,
             schedule,
             1,
-            Some(QueueBatchTarget::Number(0)),
+            Some(BatchTarget::Number(0)),
             vec![selected.clone()],
         );
         let projection = project_scheduled_eta(now, &snapshot, &selected).unwrap();
@@ -492,10 +471,10 @@ mod tests {
             Some(400),
             [Some(100); 24],
             1,
-            Some(QueueBatchTarget::Number(0)),
+            Some(BatchTarget::Number(0)),
             vec![selected.clone()],
         );
-        let mut weekly = vec![[Some(100); 24]; 7];
+        let mut weekly = vec![vec![Some(100); 24]; 7];
         weekly[4][0] = Some(400);
         snapshot.scheduler.weekly_limits_bps = weekly;
         snapshot.scheduler.per_day = true;
@@ -514,7 +493,7 @@ mod tests {
             Some(100),
             [Some(100); 24],
             1,
-            Some(QueueBatchTarget::Number(0)),
+            Some(BatchTarget::Number(0)),
             vec![first, second, selected.clone()],
         );
         let projection = project_scheduled_eta(now, &snapshot, &selected).unwrap();
@@ -535,7 +514,7 @@ mod tests {
             Some(100),
             [Some(100); 24],
             2,
-            Some(QueueBatchTarget::Number(0)),
+            Some(BatchTarget::Number(0)),
             vec![short, long, selected.clone()],
         );
         let projection = project_scheduled_eta(now, &snapshot, &selected).unwrap();
@@ -571,7 +550,7 @@ mod tests {
             Some(1_000),
             [Some(1_000); 24],
             1,
-            Some(QueueBatchTarget::Number(0)),
+            Some(BatchTarget::Number(0)),
             vec![selected.clone()],
         );
         let projection = project_scheduled_eta(now, &snapshot, &selected).unwrap();
@@ -590,7 +569,7 @@ mod tests {
             Some(500),
             [Some(500); 24],
             3,
-            Some(QueueBatchTarget::Number(0)),
+            Some(BatchTarget::Number(0)),
             vec![selected.clone(), short, long.clone()],
         );
         let selected_projection = project_scheduled_eta(now, &snapshot, &selected).unwrap();
@@ -609,7 +588,7 @@ mod tests {
             Some(100),
             [Some(100); 24],
             1,
-            Some(QueueBatchTarget::Number(2)),
+            Some(BatchTarget::Number(2)),
             vec![selected.clone(), current],
         );
         let projection = project_scheduled_eta(now, &snapshot, &selected).unwrap();
@@ -627,7 +606,7 @@ mod tests {
             Some(100),
             [Some(100); 24],
             1,
-            Some(QueueBatchTarget::Number(9)),
+            Some(BatchTarget::Number(9)),
             vec![numbered, selected.clone()],
         );
         assert_eq!(
@@ -656,7 +635,7 @@ mod tests {
             Some(200),
             schedule,
             1,
-            Some(QueueBatchTarget::Number(0)),
+            Some(BatchTarget::Number(0)),
             vec![selected.clone()],
         );
         let projection = project_scheduled_eta(now, &snapshot, &selected).unwrap();
@@ -674,13 +653,13 @@ mod tests {
             Some(100),
             [Some(100); 24],
             1,
-            Some(QueueBatchTarget::Number(0)),
+            Some(BatchTarget::Number(0)),
             vec![selected.clone()],
         );
         assert!(project_scheduled_eta(now, &snapshot, &selected).is_none());
         selected.completed_bytes = 0;
         snapshot.current_downloads = vec![selected.clone()];
-        snapshot.scheduler.mode = ManualOrScheduled::Manual;
+        snapshot.scheduler.mode = SpeedMode::Manual;
         assert!(project_scheduled_eta(now, &snapshot, &selected).is_none());
     }
 }

@@ -1,685 +1,705 @@
-use ratatui::{
-    style::{Color, Style},
-    widgets::{Block, Borders},
-};
+//! Every editor in the TUI is a `Form`: a list of fields plus a `FormKind`
+//! that knows how to fill the fields from the snapshot and turn them back
+//! into a request. Validation runs on every keystroke (it is cheap) and the
+//! first problem is shown under its field.
 
-use crate::webhook::WebhookPingMode;
+use crossterm::event::{KeyCode, KeyEvent};
+
+use super::{input::TextInput, plan};
 use crate::{
-    state::{TorrentStreamingMode, parse_queue_batch_token},
-    tui::input::InputField,
+    api::{
+        AddDownload, Request, RoutingPatch, SettingsPatch, Snapshot, TorrentStreamingPatch,
+        WebUiPatch, WebhookPatch,
+    },
+    links,
+    routing::{self, RoutingRule},
+    state::{self, Limit, MAX_QUEUE_BATCH, TorrentStreamingMode},
+    units, web,
+    webhook::{self, PingMode},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AddUrlField {
-    Url,
-    Batch,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormKind {
+    AddLink,
+    Batch {
+        gid: String,
+        name: String,
+    },
+    Slots,
+    ManualLimit,
+    UsualSpeed,
+    Range,
+    TorrentStreaming,
+    /// `None` adds a new rule.
+    Rule {
+        index: Option<usize>,
+    },
+    DefaultFolder,
+    Webhook,
+    Listener,
+    TrustedNetwork,
+    AllowedHost,
 }
 
-#[derive(Debug)]
-pub struct AddUrlForm {
-    pub input: InputField,
-    pub batch: InputField,
-    pub focus: AddUrlField,
+#[derive(Debug, Clone)]
+pub enum Input {
+    Text(TextInput),
+    Choice {
+        options: &'static [&'static str],
+        selected: usize,
+    },
 }
 
-#[derive(Debug)]
-pub struct SearchForm {
-    pub input: InputField,
+#[derive(Debug, Clone)]
+pub struct Field {
+    pub label: &'static str,
+    pub placeholder: &'static str,
+    pub input: Input,
 }
 
-impl AddUrlForm {
-    pub fn new() -> Self {
-        Self::with_value("")
-    }
-
-    pub fn with_value(initial: &str) -> Self {
-        let mut input = InputField::new();
-        if !initial.is_empty() {
-            input.insert_str(initial);
-        }
-        input.set_placeholder_text("https://example.com/file.iso or magnet:?...");
-        let batch = batch_field("");
-        let mut form = Self {
-            input,
-            batch,
-            focus: AddUrlField::Url,
-        };
-        form.update_blocks();
-        form
-    }
-
-    pub fn value(&self) -> String {
-        self.input.value().to_string()
-    }
-
-    pub fn batch_value(&self) -> Option<Option<u32>> {
-        parse_queue_batch_token(self.batch.value())
-    }
-
-    pub fn next_focus(&mut self) {
-        self.focus = match self.focus {
-            AddUrlField::Url => AddUrlField::Batch,
-            AddUrlField::Batch => AddUrlField::Url,
-        };
-        self.update_blocks();
-    }
-
-    pub fn previous_focus(&mut self) {
-        self.focus = match self.focus {
-            AddUrlField::Url => AddUrlField::Batch,
-            AddUrlField::Batch => AddUrlField::Url,
-        };
-        self.update_blocks();
-    }
-
-    pub fn active_input(&mut self) -> &mut InputField {
-        match self.focus {
-            AddUrlField::Url => &mut self.input,
-            AddUrlField::Batch => &mut self.batch,
-        }
-    }
-
-    fn update_blocks(&mut self) {
-        self.input
-            .set_block(field_block("Download URI", self.focus == AddUrlField::Url));
-        self.batch.set_block(field_block(
-            "Batch (optional)",
-            self.focus == AddUrlField::Batch,
-        ));
-    }
-}
-
-/// One-line batch number editor used for “set batch” and queue slot settings.
-#[derive(Debug)]
-pub struct NumberForm {
-    pub input: InputField,
-    pub hint: String,
-}
-
-impl NumberForm {
-    pub fn new(title: &str, initial: &str, placeholder: &str, hint: &str) -> Self {
-        let mut input = InputField::new();
-        input.insert_str(initial);
-        input.set_placeholder_text(placeholder);
-        input.set_block(field_block(title, true));
+impl Field {
+    fn text(label: &'static str, placeholder: &'static str, value: impl Into<String>) -> Self {
         Self {
-            input,
-            hint: hint.to_string(),
+            label,
+            placeholder,
+            input: Input::Text(TextInput::new(value)),
         }
     }
 
-    pub fn value(&self) -> String {
-        self.input.value().to_string()
-    }
-
-    pub fn batch_value(&self) -> Option<Option<u32>> {
-        parse_queue_batch_token(self.input.value())
-    }
-}
-
-fn batch_field(initial: &str) -> InputField {
-    let mut input = InputField::new();
-    if !initial.is_empty() {
-        input.insert_str(initial);
-    }
-    input.set_placeholder_text("0 (lower goes first, blank = unassigned)");
-    input
-}
-
-impl SearchForm {
-    pub fn new(initial: &str) -> Self {
-        let mut input = InputField::new();
-        input.insert_str(initial);
-        input.set_placeholder_text("type to filter by name, gid, path, source...");
-        input.set_block(field_block("Search", true));
-        Self { input }
-    }
-
-    pub fn value(&self) -> String {
-        self.input.value().to_string()
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FilenameChoice {
-    Url,
-    Remote,
-    Custom,
-}
-
-#[derive(Debug)]
-pub struct FilenameChoiceForm {
-    pub url: String,
-    pub url_filename: String,
-    pub remote_filename: String,
-    pub remote_label: String,
-    pub custom: InputField,
-    pub batch: Option<u32>,
-    pub selection: FilenameChoice,
-}
-
-impl FilenameChoiceForm {
-    pub fn new(
-        url: &str,
-        url_filename: &str,
-        remote_label: &str,
-        remote_filename: &str,
-        batch: Option<u32>,
-    ) -> Self {
-        let mut custom = InputField::new();
-        custom.insert_str(remote_filename);
-        custom.set_placeholder_text("custom-file-name.bin");
-        custom.set_block(field_block("Custom Name", false));
+    fn choice(label: &'static str, options: &'static [&'static str], selected: usize) -> Self {
         Self {
-            url: url.to_string(),
-            url_filename: url_filename.to_string(),
-            remote_filename: remote_filename.to_string(),
-            remote_label: remote_label.to_string(),
-            custom,
-            batch,
-            selection: FilenameChoice::Remote,
+            label,
+            placeholder: "",
+            input: Input::Choice { options, selected },
         }
     }
+}
 
-    pub fn next_selection(&mut self) {
-        self.selection = match self.selection {
-            FilenameChoice::Url => FilenameChoice::Remote,
-            FilenameChoice::Remote => FilenameChoice::Custom,
-            FilenameChoice::Custom => FilenameChoice::Url,
-        };
-        self.update_block();
-    }
+/// The first invalid field and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invalid {
+    pub field: usize,
+    pub message: String,
+}
 
-    pub fn previous_selection(&mut self) {
-        self.selection = match self.selection {
-            FilenameChoice::Url => FilenameChoice::Custom,
-            FilenameChoice::Remote => FilenameChoice::Url,
-            FilenameChoice::Custom => FilenameChoice::Remote,
-        };
-        self.update_block();
+fn invalid(field: usize, message: impl ToString) -> Invalid {
+    Invalid {
+        field,
+        message: message.to_string(),
     }
+}
 
-    pub fn selected_filename(&self) -> String {
-        match self.selection {
-            FilenameChoice::Url => self.url_filename.clone(),
-            FilenameChoice::Remote => self.remote_filename.clone(),
-            FilenameChoice::Custom => self.custom.value().to_string(),
-        }
-    }
-
-    pub fn update_block(&mut self) {
-        self.custom.set_block(field_block(
-            "Custom Name",
-            self.selection == FilenameChoice::Custom,
-        ));
-    }
+#[derive(Debug, Clone)]
+pub enum Submit {
+    Send(Request),
+    /// An http(s) link: probe it for filename choices before adding.
+    Resolve(AddDownload),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CancelChoice {
-    KeepPartials,
-    DeletePartials,
+pub enum FormEvent {
+    Submit,
+    Close,
+    None,
 }
 
-#[derive(Debug)]
-pub struct CancelForm {
-    pub choice: CancelChoice,
-    pub remember: bool,
+const TORRENT_MODES: &[&str] = &["Off", "Start first", "Start and end first"];
+const PING_MODES: &[&str] = &["No ping", "@everyone", "A user or role ID"];
+
+#[derive(Debug, Clone)]
+pub struct Form {
+    pub kind: FormKind,
+    pub fields: Vec<Field>,
+    pub focus: usize,
+    /// Set once the user tried to submit, so empty fields show their errors.
+    pub attempted: bool,
 }
 
-impl Default for CancelForm {
-    fn default() -> Self {
+impl Form {
+    /// A form for `kind`, filled from the current settings. `range` seeds the
+    /// schedule range editor.
+    pub fn new(kind: FormKind, snapshot: &Snapshot, range: plan::Range) -> Self {
+        let s = snapshot;
+        let fields = match &kind {
+            FormKind::AddLink => return Self::add_link("", None),
+            FormKind::Batch { gid, .. } => {
+                let batch = s.find(gid).and_then(|item| item.batch);
+                vec![Field::text(
+                    "Batch",
+                    "blank = unassigned",
+                    batch.map(|b| b.to_string()).unwrap_or_default(),
+                )]
+            }
+            FormKind::Slots => vec![Field::text(
+                "Downloads at once",
+                "3",
+                s.queue.slots.to_string(),
+            )],
+            FormKind::ManualLimit => {
+                vec![limit_field("Manual limit", s.scheduler.manual_limit_bps)]
+            }
+            FormKind::UsualSpeed => vec![limit_field(
+                "Usual internet speed",
+                s.scheduler.usual_internet_speed_bps,
+            )],
+            FormKind::Range => vec![
+                Field::text("Start hour", "0-23", range.start.to_string()),
+                Field::text("End hour", "1-24", range.end.to_string()),
+                limit_field("Limit", range.limit),
+            ],
+            FormKind::TorrentStreaming => vec![
+                Field::choice(
+                    "Streaming mode",
+                    TORRENT_MODES,
+                    torrent_mode_index(s.torrents.mode),
+                ),
+                Field::text(
+                    "Sequential buffer (MiB)",
+                    "32",
+                    s.torrents.head_size_mib.to_string(),
+                ),
+                Field::text(
+                    "End-first size (MiB)",
+                    "4",
+                    s.torrents.tail_size_mib.to_string(),
+                ),
+            ],
+            FormKind::Rule { index } => {
+                let rule = index.and_then(|index| s.routing.rules.get(index));
+                vec![
+                    Field::text(
+                        "Pattern (regex on the file name)",
+                        r"\.iso$",
+                        rule.map(|r| r.pattern.clone()).unwrap_or_default(),
+                    ),
+                    Field::text(
+                        "Folder",
+                        "~/Downloads/isos",
+                        rule.map_or_else(
+                            || s.routing.default_download_dir.clone(),
+                            |r| r.directory.clone(),
+                        ),
+                    ),
+                ]
+            }
+            FormKind::DefaultFolder => vec![Field::text(
+                "Default folder",
+                "~/Downloads",
+                s.routing.default_download_dir.clone(),
+            )],
+            FormKind::Webhook => vec![
+                Field::text(
+                    "Discord webhook URL",
+                    "blank = off",
+                    s.webhooks.discord_webhook_url.clone(),
+                ),
+                Field::choice("Ping", PING_MODES, ping_mode_index(s.webhooks.ping_mode)),
+                Field::text(
+                    "User or role ID",
+                    "only for the ID ping mode",
+                    s.webhooks.ping_id.clone().unwrap_or_default(),
+                ),
+            ],
+            FormKind::Listener => vec![
+                Field::text("Bind address", "0.0.0.0", s.web_ui.bind_address.clone()),
+                Field::text("Port", "39123", s.web_ui.port.to_string()),
+            ],
+            FormKind::TrustedNetwork => {
+                vec![Field::text("Network", "192.168.1.0/24 or 10.0.0.5", "")]
+            }
+            FormKind::AllowedHost => vec![Field::text("Host name", "downloads.example.com", "")],
+        };
         Self {
-            choice: CancelChoice::KeepPartials,
-            remember: false,
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct SpeedForm {
-    pub input: InputField,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TorrentStreamingField {
-    HeadSize,
-    TailSize,
-}
-
-#[derive(Debug)]
-pub struct TorrentStreamingForm {
-    pub head_size_mib: InputField,
-    pub tail_size_mib: InputField,
-    pub mode: TorrentStreamingMode,
-    pub focus: TorrentStreamingField,
-}
-
-impl TorrentStreamingForm {
-    pub fn new(mode: TorrentStreamingMode, head_size_mib: u32, tail_size_mib: u32) -> Self {
-        let mut head = InputField::new();
-        head.insert_str(head_size_mib.to_string());
-        head.set_placeholder_text("32");
-
-        let mut tail = InputField::new();
-        tail.insert_str(tail_size_mib.to_string());
-        tail.set_placeholder_text("4");
-
-        let mut form = Self {
-            head_size_mib: head,
-            tail_size_mib: tail,
-            mode,
-            focus: TorrentStreamingField::HeadSize,
-        };
-        form.update_blocks();
-        form
-    }
-
-    pub fn next_focus(&mut self) {
-        self.focus = match self.focus {
-            TorrentStreamingField::HeadSize => TorrentStreamingField::TailSize,
-            TorrentStreamingField::TailSize => TorrentStreamingField::HeadSize,
-        };
-        self.update_blocks();
-    }
-
-    pub fn previous_focus(&mut self) {
-        self.next_focus();
-    }
-
-    pub fn cycle_mode(&mut self) {
-        self.mode = match self.mode {
-            TorrentStreamingMode::Off => TorrentStreamingMode::StartFirst,
-            TorrentStreamingMode::StartFirst => TorrentStreamingMode::StartAndEndFirst,
-            TorrentStreamingMode::StartAndEndFirst => TorrentStreamingMode::Off,
-        };
-    }
-
-    pub fn active_input(&mut self) -> &mut InputField {
-        match self.focus {
-            TorrentStreamingField::HeadSize => &mut self.head_size_mib,
-            TorrentStreamingField::TailSize => &mut self.tail_size_mib,
+            kind,
+            fields,
+            focus: 0,
+            attempted: false,
         }
     }
 
-    pub fn values(&self) -> (TorrentStreamingMode, String, String) {
-        (
-            self.mode,
-            self.head_size_mib.value().to_string(),
-            self.tail_size_mib.value().to_string(),
-        )
-    }
-
-    fn update_blocks(&mut self) {
-        self.head_size_mib.set_block(field_block(
-            "Start-First Size (MiB)",
-            self.focus == TorrentStreamingField::HeadSize,
-        ));
-        self.tail_size_mib.set_block(field_block(
-            "End-First Size (MiB)",
-            self.focus == TorrentStreamingField::TailSize,
-        ));
-    }
-}
-
-#[derive(Debug)]
-pub struct PinForm {
-    pub input: InputField,
-}
-
-impl PinForm {
-    pub fn new(initial: &str) -> Self {
-        let mut input = InputField::new();
-        input.insert_str(initial);
-        input.set_placeholder_text("1234");
-        input.set_block(field_block("Browser PIN", true));
-        Self { input }
-    }
-
-    pub fn value(&self) -> String {
-        self.input.value().to_string()
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WebUiField {
-    BindAddress,
-    Port,
-    CookieDays,
-}
-
-#[derive(Debug)]
-pub struct WebUiForm {
-    pub bind_address: InputField,
-    pub port: InputField,
-    pub cookie_days: InputField,
-    pub focus: WebUiField,
-}
-
-impl WebUiForm {
-    pub fn new(bind_address: &str, port: u16, cookie_days: u32) -> Self {
-        let mut bind_input = InputField::new();
-        bind_input.insert_str(bind_address);
-        bind_input.set_placeholder_text("0.0.0.0");
-
-        let mut port_input = InputField::new();
-        port_input.insert_str(port.to_string());
-        port_input.set_placeholder_text("39123");
-
-        let mut days_input = InputField::new();
-        days_input.insert_str(cookie_days.to_string());
-        days_input.set_placeholder_text("30");
-
-        let mut form = Self {
-            bind_address: bind_input,
-            port: port_input,
-            cookie_days: days_input,
-            focus: WebUiField::BindAddress,
-        };
-        form.update_blocks();
-        form
-    }
-
-    pub fn next_focus(&mut self) {
-        self.focus = match self.focus {
-            WebUiField::BindAddress => WebUiField::Port,
-            WebUiField::Port => WebUiField::CookieDays,
-            WebUiField::CookieDays => WebUiField::BindAddress,
-        };
-        self.update_blocks();
-    }
-
-    pub fn previous_focus(&mut self) {
-        self.focus = match self.focus {
-            WebUiField::BindAddress => WebUiField::CookieDays,
-            WebUiField::Port => WebUiField::BindAddress,
-            WebUiField::CookieDays => WebUiField::Port,
-        };
-        self.update_blocks();
-    }
-
-    pub fn active_input(&mut self) -> &mut InputField {
-        match self.focus {
-            WebUiField::BindAddress => &mut self.bind_address,
-            WebUiField::Port => &mut self.port,
-            WebUiField::CookieDays => &mut self.cookie_days,
+    pub fn add_link(url: &str, batch: Option<u32>) -> Self {
+        Self {
+            kind: FormKind::AddLink,
+            fields: vec![
+                Field::text("Link", "https://…, ftp://…, or magnet:?…", url),
+                Field::text(
+                    "Batch",
+                    "blank = unassigned",
+                    batch.map(|b| b.to_string()).unwrap_or_default(),
+                ),
+            ],
+            focus: 0,
+            attempted: false,
         }
     }
 
-    pub fn values(&self) -> (String, String, String) {
-        (
-            self.bind_address.value().to_string(),
-            self.port.value().to_string(),
-            self.cookie_days.value().to_string(),
-        )
-    }
-
-    fn update_blocks(&mut self) {
-        self.bind_address.set_block(field_block(
-            "Bind Address",
-            self.focus == WebUiField::BindAddress,
-        ));
-        self.port
-            .set_block(field_block("Port", self.focus == WebUiField::Port));
-        self.cookie_days.set_block(field_block(
-            "Cookie Days",
-            self.focus == WebUiField::CookieDays,
-        ));
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WebhookField {
-    Url,
-    PingId,
-}
-
-#[derive(Debug)]
-pub struct WebhookForm {
-    pub url: InputField,
-    pub ping_id: InputField,
-    pub ping_mode: WebhookPingMode,
-    pub focus: WebhookField,
-}
-
-impl WebhookForm {
-    pub fn new(url: &str, ping_mode: WebhookPingMode, ping_id: &str) -> Self {
-        let mut url_input = InputField::new();
-        url_input.insert_str(url);
-        url_input.set_placeholder_text("https://discord.com/api/webhooks/...");
-
-        let mut ping_id_input = InputField::new();
-        ping_id_input.insert_str(ping_id);
-        ping_id_input.set_placeholder_text("123456789012345678");
-
-        let mut form = Self {
-            url: url_input,
-            ping_id: ping_id_input,
-            ping_mode,
-            focus: WebhookField::Url,
-        };
-        form.update_blocks();
-        form
-    }
-
-    pub fn next_focus(&mut self) {
-        self.focus = match self.focus {
-            WebhookField::Url => WebhookField::PingId,
-            WebhookField::PingId => WebhookField::Url,
-        };
-        self.update_blocks();
-    }
-
-    pub fn previous_focus(&mut self) {
-        self.next_focus();
-    }
-
-    pub fn cycle_ping_mode(&mut self) {
-        self.ping_mode = match self.ping_mode {
-            WebhookPingMode::None => WebhookPingMode::Everyone,
-            WebhookPingMode::Everyone => WebhookPingMode::SpecificId,
-            WebhookPingMode::SpecificId => WebhookPingMode::None,
-        };
-        self.update_blocks();
-    }
-
-    pub fn active_input(&mut self) -> &mut InputField {
-        match self.focus {
-            WebhookField::Url => &mut self.url,
-            WebhookField::PingId => &mut self.ping_id,
+    pub fn title(&self) -> String {
+        match &self.kind {
+            FormKind::AddLink => "Add download".into(),
+            FormKind::Batch { name, .. } => format!("Batch for {name}"),
+            FormKind::Slots => "Download slots".into(),
+            FormKind::ManualLimit => "Manual speed limit".into(),
+            FormKind::UsualSpeed => "Usual internet speed".into(),
+            FormKind::Range => "Schedule range".into(),
+            FormKind::TorrentStreaming => "Torrent streaming".into(),
+            FormKind::Rule { index: None } => "New folder rule".into(),
+            FormKind::Rule { index: Some(index) } => format!("Folder rule {}", index + 1),
+            FormKind::DefaultFolder => "Default folder".into(),
+            FormKind::Webhook => "Discord webhook".into(),
+            FormKind::Listener => "Web UI listener".into(),
+            FormKind::TrustedNetwork => "Add trusted network".into(),
+            FormKind::AllowedHost => "Add allowed host".into(),
         }
     }
 
-    pub fn values(&self) -> (String, WebhookPingMode, String) {
-        (
-            self.url.value().to_string(),
-            self.ping_mode,
-            self.ping_id.value().to_string(),
-        )
-    }
-
-    fn update_blocks(&mut self) {
-        self.url.set_block(field_block(
-            "Discord Webhook URL",
-            self.focus == WebhookField::Url,
-        ));
-        self.ping_id.set_block(field_block(
-            "Specific User/Role ID",
-            self.focus == WebhookField::PingId,
-        ));
-    }
-}
-
-impl SpeedForm {
-    pub fn new(initial: &str) -> Self {
-        let mut input = InputField::new();
-        input.insert_str(initial);
-        input.set_block(field_block("Limit", true));
-        Self { input }
-    }
-
-    pub fn value(&self) -> String {
-        self.input.value().to_string()
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RoutingField {
-    Pattern,
-    Directory,
-}
-
-#[derive(Debug)]
-pub struct RoutingRuleForm {
-    pub pattern: InputField,
-    pub directory: InputField,
-    pub focus: RoutingField,
-}
-
-impl RoutingRuleForm {
-    pub fn new(pattern: &str, directory: &str) -> Self {
-        let mut pattern_input = InputField::new();
-        pattern_input.insert_str(pattern);
-
-        let mut directory_input = InputField::new();
-        directory_input.insert_str(directory);
-
-        let mut form = Self {
-            pattern: pattern_input,
-            directory: directory_input,
-            focus: RoutingField::Pattern,
-        };
-        form.update_blocks();
-        form
-    }
-
-    pub fn values(&self) -> (String, String) {
-        (
-            self.pattern.value().to_string(),
-            self.directory.value().to_string(),
-        )
-    }
-
-    pub fn next_focus(&mut self) {
-        self.focus = match self.focus {
-            RoutingField::Pattern => RoutingField::Directory,
-            RoutingField::Directory => RoutingField::Pattern,
-        };
-        self.update_blocks();
-    }
-
-    pub fn previous_focus(&mut self) {
-        self.next_focus();
-    }
-
-    pub fn active_input(&mut self) -> &mut InputField {
-        match self.focus {
-            RoutingField::Pattern => &mut self.pattern,
-            RoutingField::Directory => &mut self.directory,
+    pub fn intro(&self) -> &'static str {
+        match self.kind {
+            FormKind::AddLink => {
+                "Paste an http(s), ftp, sftp, or magnet link. Lower batch numbers download first; links sharing a number download together."
+            }
+            FormKind::Batch { .. } => {
+                "Downloads sharing a batch number transfer together. Batches run lowest number first; unassigned downloads go last."
+            }
+            FormKind::Slots => "How many downloads may transfer at once inside a batch.",
+            FormKind::ManualLimit | FormKind::UsualSpeed => {
+                "Examples: 10M, 10 mb/s, 512K, 1.5 MiB/s, unlimited."
+            }
+            FormKind::Range => {
+                "Hours run from the start hour up to (not including) the end hour. Limits: 10M, 512K, unlimited."
+            }
+            FormKind::TorrentStreaming => {
+                "Applies to new magnet and .torrent downloads. Streaming reads files in order so playback can start early."
+            }
+            FormKind::Rule { .. } => {
+                "The first rule whose regex matches the file name picks the folder; otherwise the default folder is used."
+            }
+            FormKind::DefaultFolder => "Where downloads go when no folder rule matches.",
+            FormKind::Webhook => "Posts to Discord when downloads finish, fail, or are removed.",
+            FormKind::Listener => {
+                "Use 127.0.0.1 for this machine only, or 0.0.0.0 to listen on every network."
+            }
+            FormKind::TrustedNetwork => {
+                "Every device in this network can use the web UI without signing in."
+            }
+            FormKind::AllowedHost => {
+                "Extra Host names the web UI answers to, for reverse proxies or custom DNS. *.example.com matches subdomains."
+            }
         }
     }
 
-    fn update_blocks(&mut self) {
-        self.pattern.set_block(field_block(
-            "Regex Pattern",
-            self.focus == RoutingField::Pattern,
-        ));
-        self.directory.set_block(field_block(
-            "Directory",
-            self.focus == RoutingField::Directory,
-        ));
+    pub fn text(&self, field: usize) -> &str {
+        match self.fields.get(field).map(|f| &f.input) {
+            Some(Input::Text(input)) => input.trimmed(),
+            _ => "",
+        }
     }
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RangeField {
-    Start,
-    End,
-    Limit,
-}
+    pub fn selected(&self, field: usize) -> usize {
+        match self.fields.get(field).map(|f| &f.input) {
+            Some(Input::Choice { selected, .. }) => *selected,
+            _ => 0,
+        }
+    }
 
-#[derive(Debug)]
-pub struct RangeForm {
-    pub start: InputField,
-    pub end: InputField,
-    pub limit: InputField,
-    pub focus: RangeField,
-}
+    pub fn handle_key(&mut self, key: KeyEvent) -> FormEvent {
+        let count = self.fields.len();
+        match key.code {
+            KeyCode::Esc => return FormEvent::Close,
+            KeyCode::Enter => return FormEvent::Submit,
+            KeyCode::Tab | KeyCode::Down => self.focus = (self.focus + 1) % count,
+            KeyCode::BackTab | KeyCode::Up => self.focus = (self.focus + count - 1) % count,
+            _ => match &mut self.fields[self.focus].input {
+                Input::Text(input) => {
+                    input.handle_key(key);
+                }
+                Input::Choice { options, selected } => {
+                    let len = options.len();
+                    match key.code {
+                        KeyCode::Left | KeyCode::Char('h') => {
+                            *selected = (*selected + len - 1) % len
+                        }
+                        KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
+                            *selected = (*selected + 1) % len;
+                        }
+                        _ => {}
+                    }
+                }
+            },
+        }
+        FormEvent::None
+    }
 
-impl RangeForm {
-    pub fn new(start_hour: usize, end_hour: usize, limit: &str) -> Self {
-        let mut start = InputField::new();
-        start.insert_str(format!("{start_hour:02}"));
+    pub fn paste(&mut self, text: &str) {
+        if let Input::Text(input) = &mut self.fields[self.focus].input {
+            input.insert_str(text);
+        }
+    }
 
-        let mut end = InputField::new();
-        end.insert_str(format!("{end_hour:02}"));
+    /// Validate the fields and build what submitting would send.
+    pub fn submit(&self, snapshot: &Snapshot) -> Result<Submit, Invalid> {
+        let settings = |patch: SettingsPatch| Ok(Submit::Send(Request::UpdateSettings(patch)));
+        match &self.kind {
+            FormKind::AddLink => {
+                let url = self.text(0);
+                links::classify(url).map_err(|e| invalid(0, e))?;
+                let batch = parse_batch(self.text(1)).map_err(|e| invalid(1, e))?;
+                let add = AddDownload {
+                    url: url.to_string(),
+                    batch,
+                    ..Default::default()
+                };
+                Ok(if links::is_http(url) {
+                    Submit::Resolve(add)
+                } else {
+                    Submit::Send(Request::AddDownload(add))
+                })
+            }
+            FormKind::Batch { gid, .. } => {
+                let batch = parse_batch(self.text(0)).map_err(|e| invalid(0, e))?;
+                Ok(Submit::Send(Request::SetBatch {
+                    gid: gid.clone(),
+                    batch,
+                }))
+            }
+            FormKind::Slots => {
+                let slots = self
+                    .text(0)
+                    .parse::<u8>()
+                    .ok()
+                    .and_then(|slots| state::validate_queue_slots(slots).ok())
+                    .ok_or_else(|| {
+                        invalid(
+                            0,
+                            format!(
+                                "enter a whole number from {} to {}",
+                                state::MIN_QUEUE_SLOTS,
+                                state::MAX_QUEUE_SLOTS
+                            ),
+                        )
+                    })?;
+                settings(SettingsPatch {
+                    queue_slots: Some(slots),
+                    ..Default::default()
+                })
+            }
+            FormKind::ManualLimit => settings(SettingsPatch {
+                manual_limit: Some(self.limit(0)?),
+                ..Default::default()
+            }),
+            FormKind::UsualSpeed => settings(SettingsPatch {
+                usual_internet_speed: Some(self.limit(0)?),
+                ..Default::default()
+            }),
+            FormKind::Range => {
+                let range = self.range()?;
+                settings(plan::patch_with(&snapshot.scheduler, range))
+            }
+            FormKind::TorrentStreaming => {
+                let size = |field: usize, label: &str| {
+                    let value = self
+                        .text(field)
+                        .parse::<u32>()
+                        .map_err(|_| invalid(field, "enter a whole number of MiB"))?;
+                    state::validate_torrent_size_mib(value, label)
+                        .map_err(|e| invalid(field, e))?;
+                    Ok(value)
+                };
+                settings(SettingsPatch {
+                    torrent_streaming: Some(TorrentStreamingPatch {
+                        mode: TORRENT_MODE_VALUES[self.selected(0)],
+                        head_size_mib: size(1, "sequential buffer")?,
+                        tail_size_mib: size(2, "end-first size")?,
+                    }),
+                    ..Default::default()
+                })
+            }
+            FormKind::Rule { index } => {
+                let rule = RoutingRule {
+                    pattern: self.text(0).to_string(),
+                    directory: self.text(1).to_string(),
+                };
+                routing::validate_directory(&rule.directory).map_err(|e| invalid(1, e))?;
+                routing::validate_rule(&rule).map_err(|e| invalid(0, e))?;
+                let mut rules = snapshot.routing.rules.clone();
+                match index.filter(|index| *index < rules.len()) {
+                    Some(index) => rules[index] = rule,
+                    None => rules.push(rule),
+                }
+                settings(routing_patch(&snapshot.routing.default_download_dir, rules))
+            }
+            FormKind::DefaultFolder => {
+                routing::validate_directory(self.text(0)).map_err(|e| invalid(0, e))?;
+                settings(routing_patch(self.text(0), snapshot.routing.rules.clone()))
+            }
+            FormKind::Webhook => {
+                let url = self.text(0);
+                webhook::validate_url(url).map_err(|e| invalid(0, e))?;
+                let ping_mode = PING_MODE_VALUES[self.selected(1)];
+                webhook::validate_ping_id(ping_mode, self.text(2)).map_err(|e| invalid(2, e))?;
+                settings(SettingsPatch {
+                    webhook: Some(WebhookPatch {
+                        discord_webhook_url: url.to_string(),
+                        ping_mode,
+                        ping_id: (ping_mode == PingMode::SpecificId)
+                            .then(|| self.text(2).to_string()),
+                    }),
+                    ..Default::default()
+                })
+            }
+            FormKind::Listener => {
+                web::validate_bind_address(self.text(0)).map_err(|e| invalid(0, e))?;
+                let port = self
+                    .text(1)
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|port| *port > 0)
+                    .ok_or_else(|| invalid(1, "port must be between 1 and 65535"))?;
+                settings(web_patch(WebUiPatch {
+                    bind_address: Some(self.text(0).to_string()),
+                    port: Some(port),
+                    ..Default::default()
+                }))
+            }
+            FormKind::TrustedNetwork => {
+                let network = web::access::parse_network(self.text(0))
+                    .map_err(|e| invalid(0, e))?
+                    .to_string();
+                let mut networks = snapshot.web_ui.trusted_networks.clone();
+                if networks.contains(&network) {
+                    return Err(invalid(0, format!("{network} is already trusted")));
+                }
+                networks.push(network);
+                settings(web_patch(WebUiPatch {
+                    trusted_networks: Some(networks),
+                    ..Default::default()
+                }))
+            }
+            FormKind::AllowedHost => {
+                let host = self.text(0).to_ascii_lowercase();
+                web::access::validate_host(&host).map_err(|e| invalid(0, e))?;
+                let mut hosts = snapshot.web_ui.allowed_hosts.clone();
+                if hosts.contains(&host) {
+                    return Err(invalid(0, format!("{host} is already allowed")));
+                }
+                hosts.push(host);
+                settings(web_patch(WebUiPatch {
+                    allowed_hosts: Some(hosts),
+                    ..Default::default()
+                }))
+            }
+        }
+    }
 
-        let mut limit_input = InputField::new();
-        limit_input.insert_str(limit);
+    /// A confirmation of what the current input means, when it is valid.
+    pub fn preview(&self) -> Option<String> {
+        match &self.kind {
+            FormKind::AddLink => {
+                let batch = parse_batch(self.text(1)).ok()?;
+                links::classify(self.text(0)).ok()?;
+                Some(match batch {
+                    Some(batch) => format!("Joins batch {batch}"),
+                    None => "Unassigned: downloads after every numbered batch".into(),
+                })
+            }
+            FormKind::Batch { .. } => match parse_batch(self.text(0)).ok()? {
+                Some(batch) => Some(format!("Moves to batch {batch}")),
+                None => Some("Unassigned: downloads after every numbered batch".into()),
+            },
+            FormKind::ManualLimit | FormKind::UsualSpeed => {
+                units::describe_limit_input(self.text(0)).ok()
+            }
+            FormKind::Range => {
+                let range = self.range().ok()?;
+                Some(format!(
+                    "{:02}:00–{:02}:00 at {}",
+                    range.start,
+                    range.end,
+                    units::format_limit(range.limit)
+                ))
+            }
+            FormKind::Rule { .. } | FormKind::DefaultFolder => {
+                let field = self.fields.len() - 1;
+                routing::validate_directory(self.text(field))
+                    .ok()
+                    .map(|path| format!("Saves into {}", path.display()))
+            }
+            FormKind::Webhook if self.text(0).is_empty() => {
+                Some("Notifications are off while the URL is blank".into())
+            }
+            FormKind::TrustedNetwork => web::access::parse_network(self.text(0))
+                .ok()
+                .map(|net| format!("Trusts {net}")),
+            _ => None,
+        }
+    }
 
-        let mut form = Self {
+    fn limit(&self, field: usize) -> Result<Limit, Invalid> {
+        Limit::parse(self.text(field)).map_err(|e| invalid(field, e))
+    }
+
+    fn range(&self) -> Result<plan::Range, Invalid> {
+        let start = plan::parse_hour(self.text(0), false).map_err(|e| invalid(0, e))?;
+        let end = plan::parse_hour(self.text(1), true).map_err(|e| invalid(1, e))?;
+        if end <= start {
+            return Err(invalid(1, "end hour must be after the start hour"));
+        }
+        Ok(plan::Range {
             start,
             end,
-            limit: limit_input,
-            focus: RangeField::Start,
-        };
-        form.update_blocks();
-        form
-    }
-
-    pub fn values(&self) -> (String, String, String) {
-        (
-            self.start.value().to_string(),
-            self.end.value().to_string(),
-            self.limit.value().to_string(),
-        )
-    }
-
-    pub fn next_focus(&mut self) {
-        self.focus = match self.focus {
-            RangeField::Start => RangeField::End,
-            RangeField::End => RangeField::Limit,
-            RangeField::Limit => RangeField::Start,
-        };
-        self.update_blocks();
-    }
-
-    pub fn previous_focus(&mut self) {
-        self.focus = match self.focus {
-            RangeField::Start => RangeField::Limit,
-            RangeField::End => RangeField::Start,
-            RangeField::Limit => RangeField::End,
-        };
-        self.update_blocks();
-    }
-
-    pub fn active_input(&mut self) -> &mut InputField {
-        match self.focus {
-            RangeField::Start => &mut self.start,
-            RangeField::End => &mut self.end,
-            RangeField::Limit => &mut self.limit,
-        }
-    }
-
-    fn update_blocks(&mut self) {
-        self.start
-            .set_block(field_block("Start Hour", self.focus == RangeField::Start));
-        self.end
-            .set_block(field_block("End Hour", self.focus == RangeField::End));
-        self.limit
-            .set_block(field_block("Limit", self.focus == RangeField::Limit));
+            limit: self.limit(2)?.bps(),
+        })
     }
 }
 
-fn field_block(title: &str, focused: bool) -> Block<'static> {
-    let style = if focused {
-        Style::default().fg(Color::Cyan)
-    } else {
-        Style::default()
-    };
-    Block::default()
-        .title(title.to_string())
-        .borders(Borders::ALL)
-        .style(Style::default().bg(Color::Black))
-        .border_style(style)
+fn limit_field(label: &'static str, bps: Option<u64>) -> Field {
+    Field::text(label, "10M or unlimited", units::format_limit(bps))
+}
+
+fn parse_batch(input: &str) -> Result<Option<u32>, String> {
+    state::parse_batch_input(input).ok_or_else(|| {
+        format!("batch must be a whole number from 0 to {MAX_QUEUE_BATCH}, or blank")
+    })
+}
+
+pub fn routing_patch(default_dir: &str, rules: Vec<RoutingRule>) -> SettingsPatch {
+    SettingsPatch {
+        routing: Some(RoutingPatch {
+            default_download_dir: default_dir.to_string(),
+            rules,
+        }),
+        ..Default::default()
+    }
+}
+
+pub fn web_patch(patch: WebUiPatch) -> SettingsPatch {
+    SettingsPatch {
+        web_ui: Some(patch),
+        ..Default::default()
+    }
+}
+
+const TORRENT_MODE_VALUES: [TorrentStreamingMode; 3] = [
+    TorrentStreamingMode::Off,
+    TorrentStreamingMode::StartFirst,
+    TorrentStreamingMode::StartAndEndFirst,
+];
+const PING_MODE_VALUES: [PingMode; 3] = [PingMode::None, PingMode::Everyone, PingMode::SpecificId];
+
+fn torrent_mode_index(mode: TorrentStreamingMode) -> usize {
+    TORRENT_MODE_VALUES
+        .iter()
+        .position(|m| *m == mode)
+        .unwrap_or(0)
+}
+
+fn ping_mode_index(mode: PingMode) -> usize {
+    PING_MODE_VALUES
+        .iter()
+        .position(|m| *m == mode)
+        .unwrap_or(0)
+}
+
+pub fn torrent_mode_label(mode: TorrentStreamingMode) -> &'static str {
+    TORRENT_MODES[torrent_mode_index(mode)]
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::KeyModifiers;
+
+    use super::*;
+
+    fn type_into(form: &mut Form, text: &str) {
+        for ch in text.chars() {
+            form.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+    }
+
+    #[test]
+    fn add_link_validates_each_field_and_resolves_http() {
+        let snapshot = Snapshot::default();
+        let mut form = Form::new(FormKind::AddLink, &snapshot, plan::Range::WHOLE_DAY);
+        assert_eq!(form.submit(&snapshot).unwrap_err().field, 0);
+
+        type_into(&mut form, "https://example.com/a.iso");
+        form.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        type_into(&mut form, "abc");
+        assert_eq!(form.submit(&snapshot).unwrap_err().field, 1);
+
+        form.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        type_into(&mut form, "2");
+        match form.submit(&snapshot).unwrap() {
+            Submit::Resolve(add) => assert_eq!(add.batch, Some(2)),
+            other => panic!("expected a resolve, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn magnets_are_added_without_probing() {
+        let snapshot = Snapshot::default();
+        let mut form = Form::new(FormKind::AddLink, &snapshot, plan::Range::WHOLE_DAY);
+        form.paste("magnet:?xt=urn:btih:abc\n");
+        assert!(matches!(
+            form.submit(&snapshot),
+            Ok(Submit::Send(Request::AddDownload(_)))
+        ));
+    }
+
+    #[test]
+    fn webhook_form_only_needs_an_id_for_the_id_ping_mode() {
+        let snapshot = Snapshot::default();
+        let mut form = Form::new(FormKind::Webhook, &snapshot, plan::Range::WHOLE_DAY);
+        type_into(&mut form, "https://example.com/hook");
+        assert_eq!(form.submit(&snapshot).unwrap_err().field, 0);
+
+        form.fields[0].input = Input::Text(TextInput::new("https://discord.com/api/webhooks/1/x"));
+        form.focus = 1;
+        form.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(form.selected(1), 2, "choices wrap around");
+        assert_eq!(form.submit(&snapshot).unwrap_err().field, 2);
+
+        form.fields[2].input = Input::Text(TextInput::new("1234"));
+        let Ok(Submit::Send(Request::UpdateSettings(patch))) = form.submit(&snapshot) else {
+            panic!("expected a settings update");
+        };
+        let hook = patch.webhook.unwrap();
+        assert_eq!(hook.ping_mode, PingMode::SpecificId);
+        assert_eq!(hook.ping_id.as_deref(), Some("1234"));
+    }
+
+    #[test]
+    fn range_editor_rejects_backwards_hours() {
+        let snapshot = Snapshot::default();
+        let range = plan::Range {
+            start: 9,
+            end: 5,
+            limit: Some(1024),
+        };
+        let form = Form::new(FormKind::Range, &snapshot, range);
+        assert_eq!(form.submit(&snapshot).unwrap_err().field, 1);
+    }
+
+    #[test]
+    fn trusted_networks_are_normalized_and_deduplicated() {
+        let mut snapshot = Snapshot::default();
+        snapshot.web_ui.trusted_networks = vec!["10.0.0.0/8".into()];
+        let mut form = Form::new(FormKind::TrustedNetwork, &snapshot, plan::Range::WHOLE_DAY);
+        type_into(&mut form, "10.1.2.3/8");
+        assert!(
+            form.submit(&snapshot)
+                .unwrap_err()
+                .message
+                .contains("already")
+        );
+
+        let mut form = Form::new(FormKind::TrustedNetwork, &snapshot, plan::Range::WHOLE_DAY);
+        type_into(&mut form, "192.168.1.7/24");
+        let Ok(Submit::Send(Request::UpdateSettings(patch))) = form.submit(&snapshot) else {
+            panic!("expected a settings update");
+        };
+        assert_eq!(
+            patch.web_ui.unwrap().trusted_networks.unwrap(),
+            vec!["10.0.0.0/8".to_string(), "192.168.1.0/24".to_string()]
+        );
+    }
 }

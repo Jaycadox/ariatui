@@ -1,0 +1,358 @@
+//! Dialogs. Only one is open at a time; it owns the keyboard until closed.
+
+use crossterm::event::{KeyCode, KeyEvent};
+
+use super::{
+    app::App,
+    forms::{Form, FormEvent, Submit},
+    input::TextInput,
+    keys::Tab,
+};
+use crate::{
+    api::{AddDownload, DownloadItem, Request, ResolvedUrl, SettingsPatch},
+    links,
+    state::CancelBehavior,
+};
+
+#[derive(Debug)]
+pub struct ModalState {
+    pub id: u64,
+    /// A request for this dialog is in flight.
+    pub busy: bool,
+    /// The daemon rejected the last submit.
+    pub error: Option<String>,
+    pub modal: Modal,
+}
+
+impl ModalState {
+    pub fn new(id: u64, modal: Modal) -> Self {
+        Self {
+            id,
+            busy: false,
+            error: None,
+            modal,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Modal {
+    Form(Form),
+    ChooseName(NameChoice),
+    Cancel(CancelChoice),
+    Confirm(Confirm),
+    Search(Search),
+    Help,
+}
+
+/// The server's filename disagrees with the link: pick one or type another.
+#[derive(Debug)]
+pub struct NameChoice {
+    pub add: AddDownload,
+    pub resolved: ResolvedUrl,
+    /// A candidate index, or `candidates.len()` for the custom name.
+    pub selected: usize,
+    pub custom: TextInput,
+}
+
+impl NameChoice {
+    pub fn is_custom(&self) -> bool {
+        self.selected >= self.resolved.candidates.len()
+    }
+
+    pub fn filename(&self) -> Result<&str, String> {
+        match self.resolved.candidates.get(self.selected) {
+            Some(candidate) => Ok(&candidate.name),
+            None => links::validate_filename(self.custom.value()).map_err(|e| e.to_string()),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct CancelChoice {
+    pub gid: String,
+    pub name: String,
+    pub delete_files: bool,
+    pub remember: bool,
+    pub remembered: CancelBehavior,
+}
+
+#[derive(Debug)]
+pub struct Confirm {
+    pub title: &'static str,
+    pub message: String,
+    pub request: Request,
+    pub done: String,
+}
+
+#[derive(Debug)]
+pub struct Search {
+    pub tab: Tab,
+    pub input: TextInput,
+    previous: String,
+}
+
+impl Modal {
+    pub fn choose_name(add: AddDownload, resolved: ResolvedUrl) -> Self {
+        Self::ChooseName(NameChoice {
+            add,
+            resolved,
+            selected: 0,
+            custom: TextInput::default(),
+        })
+    }
+
+    pub fn cancel(item: &DownloadItem, remembered: CancelBehavior) -> Self {
+        Self::Cancel(CancelChoice {
+            gid: item.gid.clone(),
+            name: item.name.clone(),
+            delete_files: remembered == CancelBehavior::DeletePartials,
+            remember: remembered != CancelBehavior::Ask,
+            remembered,
+        })
+    }
+
+    pub fn search(tab: Tab, current: &str) -> Self {
+        Self::Search(Search {
+            tab,
+            input: TextInput::new(current),
+            previous: current.to_string(),
+        })
+    }
+}
+
+/// What a key did to the open dialog, applied once the dialog is no longer
+/// borrowed.
+#[allow(clippy::large_enum_variant)] // lives for one key press, never stored
+enum Outcome {
+    Stay,
+    Close,
+    /// Send on the dialog's behalf; `first` goes out beforehand, unattended.
+    Send {
+        request: Request,
+        first: Option<Request>,
+    },
+    Resolve(AddDownload),
+    /// Close the dialog and report the result in the status line.
+    Background {
+        request: Request,
+        done: String,
+    },
+    Replace(Modal),
+    Search {
+        tab: Tab,
+        text: String,
+        close: bool,
+    },
+}
+
+impl App {
+    pub(super) fn modal_key(&mut self, key: KeyEvent) {
+        let snapshot = &self.snapshot;
+        let Some(state) = self.modal.as_mut() else {
+            return;
+        };
+        let id = state.id;
+        if state.busy {
+            // Closing does not cancel the request; its error still shows.
+            if key.code == KeyCode::Esc {
+                self.modal = None;
+            }
+            return;
+        }
+        let outcome = match &mut state.modal {
+            Modal::Form(form) => match form.handle_key(key) {
+                FormEvent::Close => Outcome::Close,
+                FormEvent::None => {
+                    state.error = None;
+                    Outcome::Stay
+                }
+                FormEvent::Submit => match form.submit(snapshot) {
+                    Ok(Submit::Send(request)) => Outcome::Send {
+                        request,
+                        first: None,
+                    },
+                    Ok(Submit::Resolve(add)) => Outcome::Resolve(add),
+                    Err(invalid) => {
+                        form.attempted = true;
+                        form.focus = invalid.field;
+                        Outcome::Stay
+                    }
+                },
+            },
+            Modal::ChooseName(choice) => name_choice_key(choice, key, &mut state.error),
+            Modal::Cancel(choice) => cancel_key(choice, key),
+            Modal::Confirm(confirm) => match key.code {
+                KeyCode::Char('y') | KeyCode::Enter => Outcome::Background {
+                    request: confirm.request.clone(),
+                    done: confirm.done.clone(),
+                },
+                KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => Outcome::Close,
+                _ => Outcome::Stay,
+            },
+            Modal::Search(search) => match key.code {
+                KeyCode::Enter => Outcome::Search {
+                    tab: search.tab,
+                    text: search.input.trimmed().to_string(),
+                    close: true,
+                },
+                KeyCode::Esc => Outcome::Search {
+                    tab: search.tab,
+                    text: search.previous.clone(),
+                    close: true,
+                },
+                _ if search.input.handle_key(key) => Outcome::Search {
+                    tab: search.tab,
+                    text: search.input.trimmed().to_string(),
+                    close: false,
+                },
+                _ => Outcome::Stay,
+            },
+            Modal::Help => match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | '?') => Outcome::Close,
+                _ => Outcome::Stay,
+            },
+        };
+        self.apply_outcome(id, outcome);
+    }
+
+    pub(super) fn modal_paste(&mut self, text: &str) {
+        let Some(state) = self.modal.as_mut().filter(|state| !state.busy) else {
+            return;
+        };
+        let outcome = match &mut state.modal {
+            Modal::Form(form) => {
+                form.paste(text);
+                Outcome::Stay
+            }
+            Modal::ChooseName(choice) => {
+                choice.selected = choice.resolved.candidates.len();
+                choice.custom.insert_str(text);
+                Outcome::Stay
+            }
+            Modal::Search(search) => {
+                search.input.insert_str(text);
+                Outcome::Search {
+                    tab: search.tab,
+                    text: search.input.trimmed().to_string(),
+                    close: false,
+                }
+            }
+            _ => Outcome::Stay,
+        };
+        let id = state.id;
+        self.apply_outcome(id, outcome);
+    }
+
+    fn apply_outcome(&mut self, id: u64, outcome: Outcome) {
+        match outcome {
+            Outcome::Stay => {}
+            Outcome::Close => self.modal = None,
+            Outcome::Send { request, first } => {
+                if let Some(first) = first {
+                    self.send(first, None);
+                }
+                self.send_for_modal(id, request);
+            }
+            Outcome::Resolve(add) => self.resolve_for_modal(id, add),
+            Outcome::Background { request, done } => {
+                self.modal = None;
+                self.send(request, Some(done));
+            }
+            Outcome::Replace(modal) => self.open(modal),
+            Outcome::Search { tab, text, close } => {
+                match tab {
+                    Tab::History => self.history.search = text,
+                    _ => self.current.search = text,
+                }
+                self.sync_selections();
+                if close {
+                    self.modal = None;
+                }
+            }
+        }
+    }
+}
+
+fn name_choice_key(choice: &mut NameChoice, key: KeyEvent, error: &mut Option<String>) -> Outcome {
+    let rows = choice.resolved.candidates.len() + 1;
+    match key.code {
+        KeyCode::Esc => {
+            // Back to the add dialog with the link still filled in.
+            Outcome::Replace(Modal::Form(Form::add_link(
+                &choice.add.url,
+                choice.add.batch,
+            )))
+        }
+        KeyCode::Up | KeyCode::BackTab => {
+            choice.selected = (choice.selected + rows - 1) % rows;
+            Outcome::Stay
+        }
+        KeyCode::Down | KeyCode::Tab => {
+            choice.selected = (choice.selected + 1) % rows;
+            Outcome::Stay
+        }
+        KeyCode::Enter => match choice.filename() {
+            Ok(name) => Outcome::Send {
+                request: Request::AddDownload(AddDownload {
+                    filename: Some(name.to_string()),
+                    ..choice.add.clone()
+                }),
+                first: None,
+            },
+            Err(message) => {
+                *error = Some(message);
+                Outcome::Stay
+            }
+        },
+        _ => {
+            if !choice.is_custom() && matches!(key.code, KeyCode::Char(_)) {
+                choice.selected = rows - 1;
+            }
+            if choice.is_custom() {
+                choice.custom.handle_key(key);
+                *error = None;
+            }
+            Outcome::Stay
+        }
+    }
+}
+
+fn cancel_key(choice: &mut CancelChoice, key: KeyEvent) -> Outcome {
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => Outcome::Close,
+        KeyCode::Up
+        | KeyCode::Down
+        | KeyCode::Char('j' | 'k')
+        | KeyCode::Tab
+        | KeyCode::BackTab => {
+            choice.delete_files = !choice.delete_files;
+            Outcome::Stay
+        }
+        KeyCode::Char(' ') => {
+            choice.remember = !choice.remember;
+            Outcome::Stay
+        }
+        KeyCode::Enter => {
+            let behavior = match (choice.remember, choice.delete_files) {
+                (false, _) => CancelBehavior::Ask,
+                (true, false) => CancelBehavior::KeepPartials,
+                (true, true) => CancelBehavior::DeletePartials,
+            };
+            let first = (behavior != choice.remembered).then(|| {
+                Request::UpdateSettings(SettingsPatch {
+                    remembered_cancel_behavior: Some(behavior),
+                    ..Default::default()
+                })
+            });
+            Outcome::Send {
+                request: Request::Cancel {
+                    gid: choice.gid.clone(),
+                    delete_files: choice.delete_files,
+                },
+                first,
+            }
+        }
+        _ => Outcome::Stay,
+    }
+}

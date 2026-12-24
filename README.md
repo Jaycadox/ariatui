@@ -2,185 +2,138 @@
 
 Warning: this entire project is vibe coded. Use at your own risk.
 
-AriaTUI is a terminal UI and background daemon for managing downloads.
+AriaTUI is a download manager for Linux: a background daemon that drives `aria2c` and a built-in torrent engine, with a terminal UI, a browser UI, a Firefox extension, and a scriptable CLI on top.
 
-It provides:
-- a `ratatui` download manager UI
-- a daemon that spawns and owns `aria2c` for non-torrent downloads
-- current/history views with search, filtering, and sorting
-- pause, resume, cancel, purge, and add-by-URL controls
-- queue reordering and pause-all/resume-all controls
-- numbered download batches with a queue that holds later batches back
-- scheduled or manual global speed limits, with one plan for every day or a separate plan per weekday
-- usual-speed-aware ETA projections for scheduled limits
-- regex-based download routing rules
-- Discord webhook notifications
-- an optional browser-facing web UI with PIN pairing and signed session cookies
-- torrent and magnet support through `librqbit`, including sequential-read media mode
-- a Firefox extension for sending downloads to the web UI
+- HTTP(S), FTP, and SFTP through a supervised `aria2c`; torrents and magnets through `librqbit`, with an in-order mode for streaming media
+- numbered download batches that run one at a time
+- manual or scheduled speed limits, with one plan for every day or one per weekday
+- ETA projections that understand the schedule and the queue
+- regex folder rules
+- automatic retries with backoff for failed downloads
+- Discord notifications
+- a web UI that devices on your Tailscale network can use without logging in
+- a qBittorrent-compatible API for Sonarr, Radarr, and similar tools
 
 ## Run
-
-Start the default flow:
 
 ```bash
 cargo run
 ```
 
-This opens the TUI, attaches to a matching daemon if one is already running, and can offer service setup on supported systemd setups.
-
-Run the UI directly:
+This opens the TUI. If no daemon is running it offers to install a systemd user service, a system service, or start a background daemon for now. If the running daemon is from a different build, it offers to update and restart the service.
 
 ```bash
-cargo run -- ui
+cargo run -- ui        # just the TUI
+cargo run -- daemon    # the daemon in the foreground
+cargo run -- --help    # everything else
 ```
 
-Run the daemon directly:
+## CLI and automation
 
-```bash
-cargo run -- daemon
-```
-
-## CLI and agent automation
-
-AriaTUI also provides a structured local CLI covering downloads, queues, history, speed limits, schedules, routing, torrents, the Web UI, webhooks, and service management:
+Everything the UIs can do is also a CLI command, with JSON output for scripts and agents:
 
 ```bash
 ariatui status
-ariatui download list --json
-ariatui download add 'https://example.com/file.iso' \
-  --dir "$HOME/Downloads" \
-  --idempotency-key example-file \
-  --json
+ariatui download add 'https://example.com/file.iso' --batch 1 --idempotency-key file-1 --json
 ariatui download wait --gid 2089b05ecca3d829 --until complete,error --json
+ariatui events --format jsonl
 ```
 
-Run `ariatui capabilities --json` for machine-readable discovery and see [ariatui-skill.md](ariatui-skill.md) for the full agent-oriented guide.
-
-Enable verbose startup logging:
-
-```bash
-cargo run -- --verbose
-```
+See [ariatui-skill.md](ariatui-skill.md) for the full guide, including exit codes and the raw request API.
 
 ## Service
 
-Install the user service:
-
 ```bash
-cargo run -- service install-user
-systemctl --user enable --now ariatui-daemon.service
+ariatui service install            # user unit (runs while you're logged in, or with lingering)
+ariatui service install --system   # system unit that runs as you and starts at boot
+ariatui service status
+ariatui service uninstall [--system]
 ```
 
-Install the system service:
+The daemon shuts `aria2c` down cleanly on stop, and `aria2c` also exits if the daemon is killed outright, so downloads never keep running unsupervised. Only one daemon runs per user.
 
-```bash
-cargo run -- service install-system
-sudo systemctl enable --now ariatui-daemon.service
-```
+## Queue and batches
 
-Uninstall either one later with:
+Every download can carry a batch number from `0` to `9999`, or none.
 
-```bash
-cargo run -- service uninstall-user
-cargo run -- service uninstall-system
-```
+Batches run in ascending order and only one batch is in play at a time: downloads in later batches are paused by the scheduler and shown as `held`. When a batch finishes, the next one starts on its own. Downloads without a number run after every numbered batch. The slot count (1–16, default 3) is how many downloads in the batch in play transfer at once.
 
-## Queue & Batches
+Holding is not pausing: a held download starts again when its batch comes up, while a download you paused yourself stays paused. You can also hold a whole batch (it waits until you start it, and later batches get their turn) or start a batch out of order.
 
-Every download can carry a batch number from `0` to `9999`, or be unassigned.
+### Parallel HTTP downloads
 
-Batches run in ascending order and only one batch is *in play* at a time:
-downloads in later batches are paused by the scheduler and marked `held`. When a
-batch has nothing left to run, the next held batch starts on its own. Unassigned
-downloads sort after every numbered batch. `queue_slots` in `state.toml` (1-16,
-default `3`) decides how many downloads in the batch in play run at once, and is
-applied to `aria2c` as `--max-concurrent-downloads`.
+When a server advertises byte ranges or returns partial content, AriaTUI chooses a connection count when adding the file. It budgets one connection per 16 MiB, starting with one and topping out at eight by default. Under a speed limit it estimates how many connections can use the available bandwidth from the active slot count, the per-file limit and observed speed per connection on the same origin. The fallback estimate is 2 MiB/s per connection. aria2 enforces the actual limits and may use fewer connections.
 
-Holding is not the same as pausing: a scheduler-held download is started again
-when its batch comes up, while a download you paused yourself stays paused.
+Set `auto_connections` under `[daemon]` in `config.toml` to change the per-file ceiling (1–16) or use 0 to leave aria2 defaults intact. Supplying `--connections`, `--split` or an explicit `min-split-size` skips automatic tuning. Existing transfers keep their settings. Automatic retries use the existing retry defaults.
 
-In the TUI, on the `Current` tab:
+## Terminal UI keys
 
-- `a` add links; `Tab` moves to the batch field of the add form
-- `b` set the batch of the selected download (blank clears it)
-- `[` and `]` nudge the selected download's batch down or up
-- `H` hold the selected download's batch: it stays paused until you start it, so
-  the following batches get their turn
-- `S` start the selected download's batch now and park the others; parked
-  batches resume on their own turn
-- `Q` change the download slot count
-- `f` filter down to `held`, `s` sort by `batch`
+Press `?` in the TUI for this list.
 
-The web UI shows the batch of every row with an inline batch field, plus a queue
-panel with the slot count and per-batch `Hold`/`Start` buttons. The Firefox
-extension has a per-server `default batch number` option so links it sends land
-in a batch of your choosing.
+| Where | Keys |
+|---|---|
+| Everywhere | `q`/`Ctrl-C` quit · `Tab`/`Shift-Tab`, `h`/`l`, `←`/`→` switch tab · `1`–`7` jump to a tab · `j`/`k`, `↑`/`↓` move · `g`/`G` first/last · `PgUp`/`PgDn` page · paste a link to add it |
+| Current | `a` add link · `p`/`r` pause/resume · `Space` toggle pause · `c` cancel (uses your saved keep/delete choice) · `C` cancel and choose · `P`/`R` pause/resume all · `J`/`K` reorder · `b` set batch · `[`/`]` batch −/+ · `H` hold batch · `S` start batch · `Q` download slots · `/` search · `f` filter · `s` sort · `Enter` details |
+| History | `a` add link · `x` forget selected · `X` clear history · `/` search · `f` filter · `s` sort · `Enter` details |
+| Scheduler | `m`/`Space` manual/scheduled · `Enter`/`e` edit the selected row · `r` new range · `d`/`u` make unlimited |
+| Torrents | `m`/`Space` cycle streaming mode · `Enter`/`e` edit sizes · `a` add link |
+| Routing | `a` add rule · `Enter`/`e` edit (including the default folder) · `d` delete · `J`/`K` reorder · `t` test a file name |
+| Webhooks | `Enter`/`e` edit · `t` send a test |
+| Web UI | `m`/`Space` enable/disable · `Enter`/`e` edit listener · `t` toggle tailnet access · `a` add trusted network · `A` add allowed host · `d` remove selected |
+| Dialogs | `Enter` save · `Tab`/`↑`/`↓` next field · `←`/`→`/`Space` change a choice · `Ctrl-U`/`Ctrl-W` clear line/word · `Esc` cancel |
+
+The TUI never exits on errors: failed actions show a message, and if the daemon goes away it keeps the last state on screen and reconnects on its own.
 
 ### Speed and ETA estimation
 
-Displayed transfer speeds come from byte-counter deltas rather than directly
-from aria2's instantaneous sample. AriaTUI rejects isolated outliers, combines
-fast and slow exponential estimates, limits abrupt display changes, and treats
-sustained changes as a new baseline. Short stalls decay smoothly; long stalls
-clear the ETA. Pauses and batch holds reset sampling boundaries so idle time is
-never averaged into a resumed transfer.
+Displayed speeds come from byte-counter deltas rather than aria2's instantaneous sample: isolated outliers are rejected, fast and slow averages are blended, and sustained changes become the new baseline. Short stalls decay smoothly; long stalls clear the ETA. Pauses and holds reset sampling so idle time is never averaged in.
 
-In scheduled mode, ETA is a queue simulation rather than a simple
-`remaining / current speed` calculation. It accounts for hourly caps, usual
-Internet speed, measured utilization, active sharing ratios, slot backfilling,
-numbered and unassigned batch order, scheduler-held downloads, and bandwidth
-redistribution as peers finish. Manually paused downloads are never assumed to
-resume. Schedule transitions use local-time boundaries, including DST skips and
-repeated hours.
+In scheduled mode the ETA is a queue simulation: it accounts for hourly caps, your usual Internet speed, measured utilization, slot backfilling, batch order, held downloads, and bandwidth freed as other downloads finish. Manually paused downloads are never assumed to resume. Schedule boundaries follow local time, including DST changes.
 
 ## Web UI
 
-The web UI is optional and starts disabled by default.
+The web UI is off by default. Turn it on from the TUI's Web UI tab, the browser's Access page, or `ariatui web enable`. It listens on `0.0.0.0:39123` by default.
 
-Enable it from the TUI's `Web UI` tab, or by editing `state.toml`.
+There are no passwords, PINs, or sessions. A request is let in because of where it comes from:
 
-Default listener:
+- **this machine**: always;
+- **your tailnet**: devices on your Tailscale network, confirmed by asking the local `tailscaled` who owns the connecting address, so Tailscale's own login is what grants access. On by default; `ariatui web tailnet off` disables it;
+- **trusted networks**: any CIDR ranges you add, e.g. `ariatui web trust 192.168.1.0/24`.
 
-```text
-http://0.0.0.0:39123
-```
+Everyone else gets a "not allowed" page. Because access follows the network, the server also refuses requests whose `Host` header is a public domain name (which blocks DNS-rebinding attacks from web pages) and refuses cross-site requests that change anything. If you put AriaTUI behind a reverse proxy with its own domain, allow that name with `ariatui web allow-host downloads.example.com`.
 
-Browser login uses a 4-digit PIN approved from the terminal UI, the CLI (`ariatui web pairing approve PIN`), or an already signed-in browser's Access page. After that, the browser keeps a signed session cookie.
+The web UI and the Access page show the URL other tailnet devices should open (its MagicDNS name) and which devices used it recently.
 
-The web UI is a single-page app built with Preact and htm as plain ES modules, so there is no build step: the files in `src/web/ui/` are embedded into the binary and served with content-hashed URLs. State streams to the browser over server-sent events, and every form validates and previews as you type (speeds, links and their resolved filename and destination, folder rules, webhooks, listener settings) and saves itself once valid.
+The UI is a Preact + htm single-page app with no build step: the files in `src/web/ui/` are embedded into the binary and served with content-hashed URLs. State streams over server-sent events, and the browser sends the same requests as the CLI to `POST /api/request`.
 
-The Speed page edits the weekly schedule by painting: pick a speed "brush", then drag across hours (and, in per-day mode, across days). Each day can be copied to others with a live preview, and changes can be undone with Ctrl+Z.
+### qBittorrent API
 
-## Firefox Extension
+Sonarr, Radarr, and similar tools can add AriaTUI as a qBittorrent download client pointing at the web UI's address and port; any username and password work. They are subject to the same access rules, so run them on this machine, on your tailnet, or in a trusted network.
 
-There is a Firefox-only extension under `extensions/firefox/`.
+## Firefox extension
 
-See [extensions/firefox/README.md](extensions/firefox/README.md) for the full flow. The short version is:
+There is a Firefox extension in `extensions/firefox/`; see [its README](extensions/firefox/README.md).
 
 ```bash
 ./scripts/package_firefox_extension.sh
 ```
 
-Then load or install the generated `.xpi`, right-click any link, image, or video and choose **Download with AriaTUI**. The extension uses your browser's web UI session if you have one, or pairs with a PIN on first use.
+Install the generated `.xpi`, then right-click any link, image, or video and choose **Download with AriaTUI**. The extension works with any AriaTUI that lets its browser in: the same machine, or one on your tailnet.
 
 ## Files
 
-On first run, AriaTUI writes XDG config/state files. On a typical Linux setup these end up at:
-
 ```text
-~/.config/ariatui/config.toml
-~/.local/state/ariatui/state.toml
+~/.config/ariatui/config.toml        aria2c path, base download folder, polling
+~/.local/state/ariatui/state.toml    settings you change at runtime
+~/.local/state/ariatui/history.json  finished downloads
+~/.local/state/ariatui/queue-state.json  batch numbers and holds
+~/.local/state/ariatui/retry-state.json  pending retries
+$XDG_RUNTIME_DIR/ariatui/            the daemon socket and lock (private to you)
 ```
 
-`config.toml` holds app defaults like `aria2c` path, download directory, and polling intervals.
-
-`state.toml` holds live app settings like scheduler ranges, routing rules, webhooks, web UI settings, torrent behavior, and the download slot count.
-
-`queue-state.json` remembers each queued download's batch number and whether the scheduler is holding it, so batches survive a daemon restart.
+State files are written atomically. Settings files from older versions load as they are; the old web UI login settings are simply dropped.
 
 ## Notes
 
 - Linux only
-- `aria2c` must be installed
-- the daemon communicates with the UI over a local Unix socket
+- `aria2c` must be installed; Tailscale is optional

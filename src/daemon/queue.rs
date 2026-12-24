@@ -1,45 +1,33 @@
-use std::{collections::HashMap, path::Path};
+//! Download batches: numbered groups that run one at a time, lowest first.
+//!
+//! The planning functions are pure: they look at the current downloads and
+//! return [`QueueAction`]s for the engine to carry out.
 
-use color_eyre::eyre::Result;
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
-use crate::daemon::snapshot::{
-    DownloadItem, DownloadStatus, QueueBatchSummary, QueueBatchTarget, QueueSnapshot,
-};
+use crate::api::{BatchSummary, BatchTarget, DownloadItem, DownloadStatus, QueueSnapshot};
 
-/// Per-download queue bookkeeping, persisted so batch assignments survive
-/// daemon restarts and aria2 session reloads.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Per-download bookkeeping, persisted as `queue-state.json` so batch
+/// assignments survive daemon restarts and aria2 session reloads.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct QueueEntry {
-    #[serde(default)]
     pub batch: Option<u32>,
-    /// True while the batch scheduler (not the user) is responsible for the
-    /// pause. Only scheduler-held downloads are auto-resumed when their batch
-    /// comes up, so manual pauses are never undone.
-    #[serde(default)]
+    /// True while the batch scheduler (not the user) owns the pause. Only
+    /// scheduler-held downloads resume on their batch's turn, so manual
+    /// pauses are never undone.
     pub held: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
-pub struct QueueState {
+pub struct QueueBook {
     entries: HashMap<String, QueueEntry>,
 }
 
-impl QueueState {
-    pub fn load(path: &Path) -> Self {
-        std::fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
-    }
-
-    pub fn save(&self, path: &Path) -> Result<()> {
-        std::fs::write(path, serde_json::to_vec_pretty(self)?)?;
-        Ok(())
-    }
-
+impl QueueBook {
     pub fn batch(&self, gid: &str) -> Option<u32> {
         self.entries.get(gid).and_then(|entry| entry.batch)
     }
@@ -48,37 +36,48 @@ impl QueueState {
         self.entries.get(gid).is_some_and(|entry| entry.held)
     }
 
-    pub fn set_batch(&mut self, gid: &str, batch: Option<u32>) {
-        self.entries.entry(gid.to_string()).or_default().batch = batch;
+    /// Each mutator returns whether anything changed.
+    pub fn set_batch(&mut self, gid: &str, batch: Option<u32>) -> bool {
+        self.update(gid, |entry| entry.batch = batch)
     }
 
-    pub fn set_held(&mut self, gid: &str, held: bool) {
-        self.entries.entry(gid.to_string()).or_default().held = held;
+    pub fn set_held(&mut self, gid: &str, held: bool) -> bool {
+        self.update(gid, |entry| entry.held = held)
     }
 
-    pub fn forget(&mut self, gid: &str) {
-        self.entries.remove(gid);
-    }
-
-    /// Forget that the scheduler paused anything. Used by pause-all so a later
-    /// refresh never resurrects downloads the user stopped on purpose.
-    pub fn clear_held(&mut self) -> bool {
-        let mut changed = false;
-        for entry in self.entries.values_mut() {
-            if entry.held {
-                entry.held = false;
-                changed = true;
-            }
+    fn update(&mut self, gid: &str, change: impl FnOnce(&mut QueueEntry)) -> bool {
+        let entry = self.entries.entry(gid.to_string()).or_default();
+        let before = entry.clone();
+        change(entry);
+        let changed = *entry != before;
+        if *entry == QueueEntry::default() {
+            self.entries.remove(gid);
         }
         changed
     }
 
-    pub fn retain<F: Fn(&str) -> bool>(&mut self, keep: F) -> bool {
+    pub fn forget(&mut self, gid: &str) -> bool {
+        self.entries.remove(gid).is_some()
+    }
+
+    /// Forget every scheduler pause. Pause-all uses this so a later pass
+    /// never resumes downloads the user stopped on purpose.
+    pub fn clear_held(&mut self) -> bool {
+        let mut changed = false;
+        for entry in self.entries.values_mut().filter(|entry| entry.held) {
+            entry.held = false;
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn retain(&mut self, keep: impl Fn(&str) -> bool) -> bool {
         let before = self.entries.len();
         self.entries.retain(|gid, _| keep(gid));
         self.entries.len() != before
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -103,7 +102,7 @@ pub enum QueueAction {
 /// Attach persisted queue metadata to aria2's current view. Child downloads
 /// inherit their nearest recorded ancestor's batch even when that ancestor has
 /// already moved to aria2's stopped list.
-pub fn attach_metadata(state: &QueueState, items: &mut [DownloadItem]) {
+pub fn attach_metadata(state: &QueueBook, items: &mut [DownloadItem]) {
     let parents = items
         .iter()
         .filter_map(|item| {
@@ -136,9 +135,9 @@ pub fn attach_metadata(state: &QueueState, items: &mut [DownloadItem]) {
 
 /// Batch of a download, following aria2 child downloads (torrent follow-ups)
 /// back to the download the user actually queued.
-fn effective_batch(by_gid: &HashMap<&str, &DownloadItem>, item: &DownloadItem) -> QueueBatchTarget {
+fn effective_batch(by_gid: &HashMap<&str, &DownloadItem>, item: &DownloadItem) -> BatchTarget {
     if item.batch.is_some() {
-        return QueueBatchTarget::of(item.batch);
+        return BatchTarget::of(item.batch);
     }
     let mut current = item;
     for _ in 0..4 {
@@ -150,14 +149,11 @@ fn effective_batch(by_gid: &HashMap<&str, &DownloadItem>, item: &DownloadItem) -
         };
         current = parent;
     }
-    QueueBatchTarget::of(current.batch)
+    BatchTarget::of(current.batch)
 }
 
 fn is_pending(item: &DownloadItem) -> bool {
-    matches!(
-        item.status,
-        DownloadStatus::Active | DownloadStatus::Waiting | DownloadStatus::Paused
-    )
+    item.status.is_pending()
 }
 
 /// Decide which batch is in play and which downloads should be paused or
@@ -166,7 +162,7 @@ fn is_pending(item: &DownloadItem) -> bool {
 /// The batch in play is the lowest batch that has an unpaused download. When
 /// nothing is unpaused, the scheduler hands the turn to the lowest batch it
 /// held earlier. Downloads in later batches wait their turn.
-pub fn plan_batch_policy(items: &[DownloadItem]) -> (Option<QueueBatchTarget>, Vec<QueueAction>) {
+pub fn plan_batch_policy(items: &[DownloadItem]) -> (Option<BatchTarget>, Vec<QueueAction>) {
     let pending = items
         .iter()
         .filter(|item| is_pending(item))
@@ -217,14 +213,14 @@ pub fn plan_batch_policy(items: &[DownloadItem]) -> (Option<QueueBatchTarget>, V
 /// Batch labels with counts, lowest first, for the queue overview surfaces.
 pub fn summarize_queue(
     slots: u8,
-    active_batch: Option<QueueBatchTarget>,
+    active_batch: Option<BatchTarget>,
     items: &[DownloadItem],
 ) -> QueueSnapshot {
     let by_gid = items
         .iter()
         .map(|item| (item.gid.as_str(), item))
         .collect::<HashMap<_, _>>();
-    let mut batches: Vec<QueueBatchSummary> = Vec::new();
+    let mut batches: Vec<BatchSummary> = Vec::new();
     let mut held_count = 0usize;
     let mut pending_count = 0usize;
 
@@ -238,12 +234,9 @@ pub fn summarize_queue(
         }
         let target = effective_batch(&by_gid, item);
         if !batches.iter().any(|batch| batch.target == target) {
-            batches.push(QueueBatchSummary {
+            batches.push(BatchSummary {
                 target,
-                running: 0,
-                waiting: 0,
-                paused: 0,
-                held: 0,
+                ..Default::default()
             });
         }
         let summary = batches
@@ -277,7 +270,7 @@ pub fn summarize_queue(
 ///
 /// These pauses are deliberately not scheduler-owned: otherwise the next pass
 /// would hand the turn straight back to the batch the user just held.
-pub fn plan_hold_batch(items: &[DownloadItem], target: QueueBatchTarget) -> Vec<QueueAction> {
+pub fn plan_hold_batch(items: &[DownloadItem], target: BatchTarget) -> Vec<QueueAction> {
     let by_gid = items
         .iter()
         .map(|item| (item.gid.as_str(), item))
@@ -303,7 +296,7 @@ pub fn plan_hold_batch(items: &[DownloadItem], target: QueueBatchTarget) -> Vec<
 
 /// Give `target` the turn: release its paused downloads and hand every other
 /// batch back to the scheduler so it resumes when its own turn arrives.
-pub fn plan_start_batch(items: &[DownloadItem], target: QueueBatchTarget) -> Vec<QueueAction> {
+pub fn plan_start_batch(items: &[DownloadItem], target: BatchTarget) -> Vec<QueueAction> {
     let by_gid = items
         .iter()
         .map(|item| (item.gid.as_str(), item))
@@ -337,24 +330,11 @@ mod tests {
             gid: gid.into(),
             status,
             name: format!("{gid}.iso"),
-            primary_path: None,
-            source_uri: None,
-            info_hash: None,
-            num_seeders: None,
-            followed_by: Vec::new(),
-            belongs_to: None,
-            is_metadata_only: false,
             total_bytes: 100,
             completed_bytes: 10,
-            download_speed_bps: 0,
-            realtime_download_speed_bps: 0,
-            upload_speed_bps: 0,
-            eta_seconds: None,
-            connections: None,
-            error_code: None,
-            error_message: None,
             batch,
             queue_held: held,
+            ..Default::default()
         }
     }
 
@@ -367,7 +347,7 @@ mod tests {
         ];
         let (active, actions) = plan_batch_policy(&items);
 
-        assert_eq!(active, Some(QueueBatchTarget::Number(0)));
+        assert_eq!(active, Some(BatchTarget::Number(0)));
         assert_eq!(
             actions,
             vec![
@@ -387,7 +367,7 @@ mod tests {
         ];
         let (active, actions) = plan_batch_policy(&items);
 
-        assert_eq!(active, Some(QueueBatchTarget::Number(2)));
+        assert_eq!(active, Some(BatchTarget::Number(2)));
         assert!(actions.is_empty());
     }
 
@@ -399,7 +379,7 @@ mod tests {
         ];
         let (active, actions) = plan_batch_policy(&items);
 
-        assert_eq!(active, Some(QueueBatchTarget::Number(1)));
+        assert_eq!(active, Some(BatchTarget::Number(1)));
         assert_eq!(
             actions,
             vec![QueueAction::Release {
@@ -425,7 +405,7 @@ mod tests {
         ];
         let (active, actions) = plan_batch_policy(&items);
 
-        assert_eq!(active, Some(QueueBatchTarget::Number(7)));
+        assert_eq!(active, Some(BatchTarget::Number(7)));
         assert_eq!(
             actions,
             vec![QueueAction::Hold {
@@ -446,7 +426,7 @@ mod tests {
         ];
         let (active, actions) = plan_batch_policy(&items);
 
-        assert_eq!(active, Some(QueueBatchTarget::Number(1)));
+        assert_eq!(active, Some(BatchTarget::Number(1)));
         assert_eq!(
             actions,
             vec![QueueAction::Hold {
@@ -463,16 +443,16 @@ mod tests {
             item("c", DownloadStatus::Paused, Some(2), true),
             item("done", DownloadStatus::Complete, Some(0), false),
         ];
-        let summary = summarize_queue(2, Some(QueueBatchTarget::Number(1)), &items);
+        let summary = summarize_queue(2, Some(BatchTarget::Number(1)), &items);
 
         assert_eq!(summary.slots, 2);
         assert_eq!(summary.pending_count, 3);
         assert_eq!(summary.held_count, 1);
         assert_eq!(summary.batches.len(), 2);
-        assert_eq!(summary.batches[0].target, QueueBatchTarget::Number(1));
+        assert_eq!(summary.batches[0].target, BatchTarget::Number(1));
         assert_eq!(summary.batches[0].running, 1);
         assert_eq!(summary.batches[0].waiting, 1);
-        assert_eq!(summary.batches[1].target, QueueBatchTarget::Number(2));
+        assert_eq!(summary.batches[1].target, BatchTarget::Number(2));
         assert_eq!(summary.batches[1].held, 1);
     }
 
@@ -481,11 +461,11 @@ mod tests {
         let mut child = item("torrent-child", DownloadStatus::Active, Some(4), false);
         child.belongs_to = Some("metadata-parent".into());
 
-        let summary = summarize_queue(2, Some(QueueBatchTarget::Number(4)), &[child]);
+        let summary = summarize_queue(2, Some(BatchTarget::Number(4)), &[child]);
 
         assert_eq!(summary.pending_count, 1);
         assert_eq!(summary.batches.len(), 1);
-        assert_eq!(summary.batches[0].target, QueueBatchTarget::Number(4));
+        assert_eq!(summary.batches[0].target, BatchTarget::Number(4));
         assert_eq!(summary.batches[0].running, 1);
     }
 
@@ -495,7 +475,7 @@ mod tests {
             item("current", DownloadStatus::Active, Some(0), false),
             item("later", DownloadStatus::Paused, Some(1), true),
         ];
-        let held = plan_hold_batch(&items, QueueBatchTarget::Number(0));
+        let held = plan_hold_batch(&items, BatchTarget::Number(0));
         assert_eq!(
             held,
             vec![QueueAction::HoldByUser {
@@ -509,7 +489,7 @@ mod tests {
             item("later", DownloadStatus::Paused, Some(1), true),
         ];
         let (active, actions) = plan_batch_policy(&after);
-        assert_eq!(active, Some(QueueBatchTarget::Number(1)));
+        assert_eq!(active, Some(BatchTarget::Number(1)));
         assert_eq!(
             actions,
             vec![QueueAction::Release {
@@ -523,7 +503,7 @@ mod tests {
         let items = vec![item("later", DownloadStatus::Paused, Some(2), true)];
 
         assert_eq!(
-            plan_hold_batch(&items, QueueBatchTarget::Number(2)),
+            plan_hold_batch(&items, BatchTarget::Number(2)),
             vec![QueueAction::KeepPausedByUser {
                 gid: "later".into()
             }]
@@ -532,7 +512,7 @@ mod tests {
 
     #[test]
     fn child_inherits_batch_when_parent_is_no_longer_in_snapshot() {
-        let mut state = QueueState::default();
+        let mut state = QueueBook::default();
         state.set_batch("metadata-parent", Some(7));
         let mut child = item("torrent-child", DownloadStatus::Active, None, false);
         child.belongs_to = Some("metadata-parent".into());
@@ -548,7 +528,7 @@ mod tests {
             item("current", DownloadStatus::Active, Some(0), false),
             item("wanted", DownloadStatus::Paused, Some(2), false),
         ];
-        let actions = plan_start_batch(&items, QueueBatchTarget::Number(2));
+        let actions = plan_start_batch(&items, BatchTarget::Number(2));
         assert_eq!(
             actions,
             vec![
@@ -564,7 +544,7 @@ mod tests {
 
     #[test]
     fn queue_entries_round_trip_and_prune() {
-        let mut state = QueueState::default();
+        let mut state = QueueBook::default();
         state.set_batch("gid-a", Some(3));
         state.set_held("gid-b", true);
         assert_eq!(state.batch("gid-a"), Some(3));
