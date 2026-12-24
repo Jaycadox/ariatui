@@ -47,7 +47,7 @@ For iterating on the extension. Firefox removes temporary add-ons when it exits.
 On Firefox Nightly or Developer Edition:
 
 1. In `about:config`, set `xpinstall.signatures.required` to `false`.
-2. Package the extension with `./scripts/package_firefox_extension.sh`. It prints the output path, usually `dist/download-via-ariatui-0.3.0.xpi`.
+2. Package the extension with `./scripts/package_firefox_extension.sh`. It prints the output path, usually `dist/download-via-ariatui-0.3.1.xpi`.
 3. In `about:addons`, open the gear menu, choose **Install Add-on From File…**, and pick the `.xpi`.
 
 The install survives restarts. Unsigned installs don't update themselves: rebuild and reinstall after changes.
@@ -58,4 +58,6 @@ LibreWolf takes the same `.xpi` if its build allows unsigned add-ons; otherwise 
 
 - Remotes and preferences live only in extension storage.
 - The UI reuses the web UI's vendored Preact/htm (`vendor/`) and design tokens (`ui/ui.css`).
+- The manifest sets its own content security policy because Firefox's Manifest V3 default upgrades `http://` requests to `https://`, which breaks every plain `http://` remote except this machine.
+- VPN or proxy extensions can block remotes. If a tailnet remote is **Unreachable** only inside Firefox, exclude its address in that extension.
 - Plain `http://` remotes work but aren't encrypted. Tailscale encrypts the traffic for you; elsewhere prefer TLS.

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AriaTUI",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Send links, media, and magnets to a local or remote AriaTUI.",
   "icons": {
     "48": "icons/ariatui-48.svg",
@@ -18,6 +18,9 @@
   "background": {
     "scripts": ["background.js"],
     "type": "module"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'"
   },
   "options_ui": {
     "page": "options.html",
