@@ -372,6 +372,10 @@ struct StateEvent: Codable {
     var eta: [String: Double]?
     var client: Client?
     var warnings: [String]?
+    /// Missing from daemons older than qBittorrent support.
+    var qbt: QbtStatus?
+    var qbtTorrents: [Torrent]?
+    var qbtDelta: TorrentDelta?
 
     enum CodingKeys: String, CodingKey {
         case daemon, scheduler, torrents, routing, queue, eta, client, warnings
@@ -384,6 +388,9 @@ struct StateEvent: Codable {
         case history = "history_downloads"
         case historyDelta = "history_downloads_delta"
         case historyID = "history_id"
+        case qbt = "qbittorrent"
+        case qbtTorrents = "qbt_torrents"
+        case qbtDelta = "qbt_torrents_delta"
     }
 }
 
@@ -441,6 +448,7 @@ struct Machine: Decodable, Equatable, Identifiable {
 }
 
 struct AddedDownload: Decodable {
+    var created: Bool?
     var gid: String
     var name: String
     var directory: String
@@ -472,7 +480,25 @@ struct FoldersPreview: Decodable {
         var source: String
     }
 
+    /// What a torrent can be given before it goes to qBittorrent.
+    struct Qbt: Decodable, Equatable {
+        var link: QbtStatus.Link
+        var error: String?
+        var takesTorrents: Bool
+        var vpn: String?
+        var defaultFolder: String
+        var categories: [TorrentCategory]
+        var tags: [String]
+
+        enum CodingKeys: String, CodingKey {
+            case link, error, vpn, categories, tags
+            case takesTorrents = "takes_torrents"
+            case defaultFolder = "default_save_path"
+        }
+    }
+
     var directories: [Folder]
+    var qbittorrent: Qbt?
 }
 
 struct RulesPreview: Decodable {

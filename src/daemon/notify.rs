@@ -83,7 +83,7 @@ fn event_key(item: &DownloadItem) -> String {
     )
 }
 
-fn describe(item: &DownloadItem) -> Message {
+pub fn describe(item: &DownloadItem) -> Message {
     let title = match item.status {
         DownloadStatus::Complete => "Download completed",
         DownloadStatus::Error => "Download keeps failing",

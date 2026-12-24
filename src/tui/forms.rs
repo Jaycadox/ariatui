@@ -12,6 +12,7 @@ use crate::{
         TorrentStreamingPatch, WebUiPatch, WebhookPatch,
     },
     links,
+    qbt::model::{QbtLogin, Torrent, TorrentAction},
     routing::{self, RoutingRule},
     state::{self, Limit, MAX_QUEUE_BATCH, TorrentStreamingMode},
     units, web,
@@ -39,6 +40,26 @@ pub enum FormKind {
     Listener,
     TrustedNetwork,
     AllowedHost,
+    /// Another AriaTUI server to manage from here.
+    AddServer,
+    /// Where qBittorrent is and how to sign in.
+    Qbittorrent,
+    TorrentLabels {
+        hash: String,
+    },
+    TorrentLimits {
+        hash: String,
+    },
+    TorrentMove {
+        hash: String,
+    },
+    TorrentRename {
+        hash: String,
+    },
+    FileRename {
+        hash: String,
+        from: String,
+    },
     /// Share the schedule with a machine that wasn't found by itself.
     SyncAddress {
         push: bool,
@@ -70,6 +91,14 @@ impl Field {
         }
     }
 
+    fn secret(label: &'static str, placeholder: &'static str) -> Self {
+        Self {
+            label,
+            placeholder,
+            input: Input::Text(TextInput::secret()),
+        }
+    }
+
     fn choice(label: &'static str, options: &'static [&'static str], selected: usize) -> Self {
         Self {
             label,
@@ -98,6 +127,18 @@ pub enum Submit {
     Send(Request),
     /// An http(s) link: probe it for filename choices before adding.
     Resolve(AddDownload),
+    Server {
+        address: String,
+        name: String,
+    },
+    /// Several requests; the last one decides whether the dialog closes.
+    Many(Vec<Request>),
+    /// Give a torrent these labels, making what doesn't exist yet.
+    Labels {
+        hash: String,
+        category: String,
+        tags: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,6 +255,58 @@ impl Form {
                 vec![Field::text("Network", "192.168.1.0/24 or 10.0.0.5", "")]
             }
             FormKind::AllowedHost => vec![Field::text("Host name", "downloads.example.com", "")],
+            FormKind::AddServer => vec![
+                Field::text("Address", "a host name, address, or pairing link", ""),
+                Field::text("Name", "blank = its host name", ""),
+            ],
+            FormKind::Qbittorrent => vec![
+                Field::text(
+                    "Address",
+                    "blank = find it on this machine",
+                    if s.qbittorrent.custom_url {
+                        s.qbittorrent.url.clone()
+                    } else {
+                        String::new()
+                    },
+                ),
+                Field::text("Name", "admin", ""),
+                Field::secret("Password", "blank if it doesn't ask"),
+                Field::secret("API key", "instead of a name and password"),
+            ],
+            FormKind::TorrentLabels { hash } => {
+                let torrent = torrent(s, hash);
+                vec![
+                    Field::text("Category", "blank = none", torrent.category),
+                    Field::text("Tags", "separated by commas", torrent.tags.join(", ")),
+                ]
+            }
+            FormKind::TorrentLimits { hash } => {
+                let torrent = torrent(s, hash);
+                let share = |value: f64| match value {
+                    -2.0 => "global".to_string(),
+                    value if value < 0.0 => "none".into(),
+                    value => value.to_string(),
+                };
+                vec![
+                    limit_field("Download limit", torrent.download_limit_bps),
+                    limit_field("Upload limit", torrent.upload_limit_bps),
+                    Field::text("Stop at ratio", SHARE_HINT, share(torrent.ratio_limit)),
+                    Field::text(
+                        "Stop after seeding, minutes",
+                        SHARE_HINT,
+                        share(torrent.seeding_minutes_limit as f64),
+                    ),
+                ]
+            }
+            FormKind::TorrentMove { hash } => vec![Field::text(
+                "New folder",
+                "/path/on/that/machine",
+                torrent(s, hash).save_path,
+            )],
+            FormKind::TorrentRename { hash } => {
+                vec![Field::text("Name", "", torrent(s, hash).name)]
+            }
+            FormKind::FileRename { from, .. } => vec![Field::text("Name", "", file_name(from))],
             FormKind::SyncAddress { push } => vec![
                 Field::text("Machine", "a name or address", ""),
                 Field::choice("Direction", SYNC_DIRECTIONS, usize::from(*push)),
@@ -232,7 +325,7 @@ impl Form {
         Self {
             kind: FormKind::AddLink,
             fields: vec![
-                Field::text("Link", "https://…, ftp://…, or magnet:?…", url),
+                Field::text("Link", "https://…, magnet:?…, or a .torrent file", url),
                 Field::text(
                     "Batch",
                     "blank = unassigned",
@@ -260,6 +353,13 @@ impl Form {
             FormKind::Listener => "Web UI listener".into(),
             FormKind::TrustedNetwork => "Add trusted network".into(),
             FormKind::AllowedHost => "Add allowed host".into(),
+            FormKind::AddServer => "Add a server".into(),
+            FormKind::Qbittorrent => "Connect to qBittorrent".into(),
+            FormKind::TorrentLabels { .. } => "Category and tags".into(),
+            FormKind::TorrentLimits { .. } => "Torrent limits".into(),
+            FormKind::TorrentMove { .. } => "Move files".into(),
+            FormKind::TorrentRename { .. } => "Rename torrent".into(),
+            FormKind::FileRename { .. } => "Rename file".into(),
             FormKind::SyncAddress { .. } => "Sync schedule".into(),
         }
     }
@@ -267,7 +367,7 @@ impl Form {
     pub fn intro(&self) -> &'static str {
         match self.kind {
             FormKind::AddLink => {
-                "Paste an http(s), ftp, sftp, or magnet link. Lower batch numbers download first; links sharing a number download together."
+                "Paste a link, a magnet, or the path of a .torrent file. Lower batch numbers download first; links sharing a number download together."
             }
             FormKind::Batch { .. } => {
                 "Downloads sharing a batch number transfer together. Batches run lowest number first; unassigned downloads go last."
@@ -296,6 +396,21 @@ impl Form {
             FormKind::AllowedHost => {
                 "Extra Host names the web UI answers to, for reverse proxies or custom DNS. *.example.com matches subdomains."
             }
+            FormKind::AddServer => {
+                "The other machine's web UI must be on and let this one in, which it does over Tailscale unless you changed that."
+            }
+            FormKind::Qbittorrent => {
+                "The login is kept in a file only you can read. Leave it blank if qBittorrent lets this machine in."
+            }
+            FormKind::TorrentLabels { .. } => "A category that doesn't exist yet is created.",
+            FormKind::TorrentLimits { .. } => {
+                "Limits: 10M, 512K, unlimited. Seeding: a number, none, or global for qBittorrent's own setting."
+            }
+            FormKind::TorrentMove { .. } => {
+                "qBittorrent moves the files itself, so its user needs access to the folder."
+            }
+            FormKind::TorrentRename { .. } => "Changes the name in the list, not the files.",
+            FormKind::FileRename { .. } => "Renames the file on disk.",
             FormKind::SyncAddress { .. } => {
                 "The other machine's web UI must be on and let this one in."
             }
@@ -356,7 +471,9 @@ impl Form {
         match &self.kind {
             FormKind::AddLink => {
                 let url = self.text(0);
-                links::classify(url).map_err(|e| invalid(0, e))?;
+                if !links::is_torrent_path(url) {
+                    links::classify(url).map_err(|e| invalid(0, e))?;
+                }
                 let batch = parse_batch(self.text(1)).map_err(|e| invalid(1, e))?;
                 let add = AddDownload {
                     url: url.to_string(),
@@ -502,6 +619,88 @@ impl Form {
                     ..Default::default()
                 }))
             }
+            FormKind::AddServer => match self.text(0) {
+                "" => Err(invalid(0, "type an address")),
+                address => Ok(Submit::Server {
+                    address: address.to_string(),
+                    name: self.text(1).to_string(),
+                }),
+            },
+            FormKind::Qbittorrent => Ok(Submit::Send(Request::ConnectQbittorrent(QbtLogin {
+                url: self.text(0).to_string(),
+                username: match self.text(1) {
+                    "" if !self.text(2).is_empty() => "admin".into(),
+                    name => name.to_string(),
+                },
+                password: self.text(2).to_string(),
+                api_key: self.text(3).to_string(),
+            }))),
+            FormKind::TorrentLabels { hash } => Ok(Submit::Labels {
+                hash: hash.clone(),
+                category: self.text(0).to_string(),
+                tags: self
+                    .text(1)
+                    .split(',')
+                    .map(|tag| tag.trim().to_string())
+                    .filter(|tag| !tag.is_empty())
+                    .collect(),
+            }),
+            FormKind::TorrentLimits { hash } => {
+                let share = |field: usize| match self.text(field) {
+                    "global" => Ok(-2.0),
+                    "" | "none" | "unlimited" => Ok(-1.0),
+                    text => text
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|number| *number >= 0.0)
+                        .ok_or_else(|| invalid(field, "type a number, none, or global")),
+                };
+                Ok(Submit::Many(vec![
+                    on_torrent(
+                        hash,
+                        TorrentAction::ShareLimits {
+                            ratio: share(2)?,
+                            seeding_minutes: share(3)? as i64,
+                            inactive_minutes: torrent(snapshot, hash).inactive_minutes_limit,
+                        },
+                    ),
+                    on_torrent(
+                        hash,
+                        TorrentAction::Limits {
+                            download: Some(self.limit(0)?),
+                            upload: Some(self.limit(1)?),
+                        },
+                    ),
+                ]))
+            }
+            FormKind::TorrentMove { hash } => Ok(Submit::Send(on_torrent(
+                hash,
+                TorrentAction::MoveTo {
+                    path: self.text(0).to_string(),
+                },
+            ))),
+            FormKind::TorrentRename { hash } => {
+                let name = self.text(0).to_string();
+                if name.is_empty() {
+                    return Err(invalid(0, "type a name"));
+                }
+                Ok(Submit::Send(on_torrent(
+                    hash,
+                    TorrentAction::Rename { name },
+                )))
+            }
+            FormKind::FileRename { hash, from } => {
+                let name = links::validate_filename(self.text(0)).map_err(|e| invalid(0, e))?;
+                let to = match from.rsplit_once('/') {
+                    Some((folder, _)) => format!("{folder}/{name}"),
+                    None => name.to_string(),
+                };
+                let action = TorrentAction::RenameFile {
+                    from: from.clone(),
+                    to,
+                };
+                Ok(Submit::Send(on_torrent(hash, action)))
+            }
             FormKind::SyncAddress { .. } => {
                 if self.text(0).is_empty() {
                     return Err(invalid(0, "name the other machine"));
@@ -523,7 +722,9 @@ impl Form {
         match &self.kind {
             FormKind::AddLink => {
                 let batch = parse_batch(self.text(1)).ok()?;
-                links::classify(self.text(0)).ok()?;
+                if !links::is_torrent_path(self.text(0)) {
+                    links::classify(self.text(0)).ok()?;
+                }
                 Some(match batch {
                     Some(batch) => format!("Joins batch {batch}"),
                     None => "Unassigned: downloads after every numbered batch".into(),
@@ -576,6 +777,24 @@ impl Form {
             end,
             limit: self.limit(2)?.bps(),
         })
+    }
+}
+
+const SHARE_HINT: &str = "a number, none, or global";
+
+fn torrent(snapshot: &Snapshot, hash: &str) -> Torrent {
+    let found = snapshot.qbt_torrents.iter().find(|t| t.hash == hash);
+    found.cloned().unwrap_or_default()
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn on_torrent(hash: &str, action: TorrentAction) -> Request {
+    Request::Torrents {
+        hashes: vec![hash.to_string()],
+        action,
     }
 }
 

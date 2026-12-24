@@ -118,4 +118,55 @@ final class SharedTests: XCTestCase {
         model.headers = "nope"
         XCTAssertThrowsError(try model.options())
     }
+
+    func testTorrentsOnlyBringWhatChanged() throws {
+        let first = #"{"qbt_torrents":[{"hash":"a","name":"A","state":"downloading","seeds":1,"eta_seconds":9},{"hash":"b","name":"B","state":"new_state"}]}"#
+        let torrents = try XCTUnwrap(JSONDecoder().decode(StateEvent.self, from: Data(first.utf8)).qbtTorrents)
+        XCTAssertEqual(torrents[1].state, .unknown)
+        let second = #"{"qbt_torrents_delta":{"changed":[{"hash":"a","seeds":4,"eta_seconds":null},{"hash":"c","name":"C","state":"idle"}],"order":["c","a"]}}"#
+        let delta = try XCTUnwrap(JSONDecoder().decode(StateEvent.self, from: Data(second.utf8)).qbtDelta)
+        let merged = delta.applied(to: torrents)
+        XCTAssertEqual(merged.map(\.name), ["C", "A"])
+        XCTAssertEqual(merged[1].seeds, 4)
+        XCTAssertEqual(merged[1].state, .downloading)
+        XCTAssertNil(merged[1].eta)
+    }
+
+    func testPreferenceValuesKeepTheirKind() throws {
+        func value(_ json: String) throws -> Preference.Value { try JSONDecoder().decode([Preference.Value].self, from: Data("[\(json)]".utf8))[0] }
+        XCTAssertEqual(try value("true"), .flag(true))
+        XCTAssertEqual(try value("5").json as? Int64, 5)
+        XCTAssertEqual(try value("1.5").json as? Double, 1.5)
+        XCTAssertEqual(try value(#""x""#), .text("x"))
+        XCTAssertEqual(try value("null"), .none)
+    }
+
+    /// Opens a real .torrent file and adds it to a real daemon, like the share
+    /// sheet does. Needs `TEST_RUNNER_ARIATUI_URL` and `TEST_RUNNER_TORRENT_URL`.
+    @MainActor
+    func testOpeningATorrentFile() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let address = environment["ARIATUI_URL"].flatMap(URL.init), let link = environment["TORRENT_FILE"].flatMap(URL.init) else {
+            throw XCTSkip("no daemon to test against")
+        }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("lab.torrent")
+        try await URLSession.shared.data(from: link).0.write(to: file)
+        let model = AddModel(device: Device(name: "lab", url: address))
+        await model.loadFolders()
+        model.open([file])
+        for _ in 0..<50 where model.files.isEmpty { try await Task.sleep(nanoseconds: 100_000_000) }
+        XCTAssertEqual(model.files.count, 8)
+        XCTAssert(model.toQbt)
+        model.setPriority([0, 1], 0)
+        model.paused = true
+        XCTAssert(model.canSend)
+        await model.send()
+        XCTAssertEqual(model.sending, .sent("LibriVox - Sherlock Holmes"))
+        // Now it's there, and offering it again says so.
+        let again = AddModel(device: Device(name: "lab", url: address))
+        await again.loadFolders()
+        again.open([file])
+        for _ in 0..<50 where again.opened.isEmpty { try await Task.sleep(nanoseconds: 100_000_000) }
+        XCTAssertFalse(again.canSend)
+    }
 }

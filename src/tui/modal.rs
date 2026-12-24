@@ -8,13 +8,16 @@ use super::{
     input::TextInput,
     keys::Tab,
     plan,
+    servers::{ServerJob, ServerList},
+    torrents::{FileChoice, PreferenceList},
 };
 use crate::{
     api::{
         AddDownload, DownloadItem, Machine, PairVia, Request, ResolvedUrl, ScheduleSync,
-        SettingsPatch, SyncDirection, WebUiSnapshot,
+        SettingsPatch, Snapshot, SyncDirection, WebUiSnapshot,
     },
     links,
+    qbt::model::{LabelChange, TorrentAction},
     state::CancelBehavior,
     web::pairing,
 };
@@ -50,6 +53,16 @@ pub enum Modal {
     /// A QR code for the phone app, for the chosen way to connect.
     Pair(PairVia),
     Sync(SyncChoice),
+    Servers(ServerList),
+    /// Which files of a torrent to download, and in what order.
+    Files(FileChoice),
+    /// qBittorrent's settings.
+    Preferences(PreferenceList),
+    Remove {
+        hash: String,
+        name: String,
+        delete_files: bool,
+    },
     Help,
 }
 
@@ -156,6 +169,12 @@ enum Outcome {
         first: Option<Request>,
     },
     Resolve(AddDownload),
+    /// Send all but the last unattended.
+    Many(Vec<Request>),
+    Server {
+        address: String,
+        name: String,
+    },
     /// Send and keep the dialog open.
     Request(Request),
     /// Close the dialog and report the result in the status line.
@@ -173,6 +192,15 @@ enum Outcome {
 
 impl App {
     pub(super) fn modal_key(&mut self, key: KeyEvent) {
+        // These two work with more than the dialog itself.
+        if let Some(state) = self.modal.as_ref().filter(|state| !state.busy) {
+            match state.modal {
+                Modal::Servers(_) => return self.servers_key(key),
+                Modal::Files(_) => return self.files_key(key),
+                Modal::Preferences(_) => return self.preferences_key(key),
+                _ => {}
+            }
+        }
         let snapshot = &self.snapshot;
         let Some(state) = self.modal.as_mut() else {
             return;
@@ -198,6 +226,13 @@ impl App {
                         first: None,
                     },
                     Ok(Submit::Resolve(add)) => Outcome::Resolve(add),
+                    Ok(Submit::Server { address, name }) => Outcome::Server { address, name },
+                    Ok(Submit::Many(requests)) => Outcome::Many(requests),
+                    Ok(Submit::Labels {
+                        hash,
+                        category,
+                        tags,
+                    }) => Outcome::Many(label_requests(snapshot, &hash, category, tags)),
                     Err(invalid) => {
                         form.attempted = true;
                         form.focus = invalid.field;
@@ -246,6 +281,26 @@ impl App {
                 },
                 _ => sync_key(choice, key),
             },
+            Modal::Servers(_) | Modal::Files(_) | Modal::Preferences(_) => Outcome::Stay,
+            Modal::Remove {
+                hash, delete_files, ..
+            } => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => Outcome::Close,
+                KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::Char('j' | 'k') => {
+                    *delete_files = !*delete_files;
+                    Outcome::Stay
+                }
+                KeyCode::Enter => Outcome::Send {
+                    request: Request::Torrents {
+                        hashes: vec![hash.clone()],
+                        action: TorrentAction::Delete {
+                            delete_files: *delete_files,
+                        },
+                    },
+                    first: None,
+                },
+                _ => Outcome::Stay,
+            },
             Modal::Help => match key.code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | '?') => Outcome::Close,
                 _ => Outcome::Stay,
@@ -266,6 +321,13 @@ impl App {
             Modal::ChooseName(choice) => {
                 choice.selected = choice.resolved.candidates.len();
                 choice.custom.insert_str(text);
+                Outcome::Stay
+            }
+            Modal::Preferences(PreferenceList {
+                editing: Some(input),
+                ..
+            }) => {
+                input.insert_str(text);
                 Outcome::Stay
             }
             Modal::Search(search) => {
@@ -292,6 +354,23 @@ impl App {
                 }
                 self.send_for_modal(id, request);
             }
+            Outcome::Server { address, name } => {
+                if let Some(modal) = &mut self.modal {
+                    modal.busy = true;
+                    modal.error = None;
+                }
+                self.server_jobs.push(ServerJob::Add { address, name });
+            }
+            Outcome::Many(mut requests) => {
+                let last = requests.pop();
+                for request in requests {
+                    self.send(request, None);
+                }
+                match last {
+                    Some(last) => self.send_for_modal(id, last),
+                    None => self.modal = None,
+                }
+            }
             Outcome::Request(request) => self.send(request, None),
             Outcome::Resolve(add) => self.resolve_for_modal(id, add),
             Outcome::Background { request, done } => {
@@ -302,6 +381,7 @@ impl App {
             Outcome::Search { tab, text, close } => {
                 match tab {
                     Tab::History => self.history.search = text,
+                    Tab::Torrents => self.torrents.search = text,
                     _ => self.current.search = text,
                 }
                 self.sync_selections();
@@ -311,6 +391,49 @@ impl App {
             }
         }
     }
+}
+
+/// What it takes to give a torrent exactly this category and these tags.
+fn label_requests(
+    snapshot: &Snapshot,
+    hash: &str,
+    category: String,
+    tags: Vec<String>,
+) -> Vec<Request> {
+    let qbt = &snapshot.qbittorrent;
+    let found = snapshot.qbt_torrents.iter().find(|t| t.hash == hash);
+    let Some(torrent) = found else {
+        return Vec::new();
+    };
+    let on = |action| Request::Torrents {
+        hashes: vec![hash.to_string()],
+        action,
+    };
+    let mut requests = Vec::new();
+    if category != torrent.category {
+        let known = qbt.categories.iter().any(|each| each.name == category);
+        if !category.is_empty() && !known {
+            requests.push(Request::TorrentLabels(LabelChange::SaveCategory {
+                name: category.clone(),
+                save_path: String::new(),
+            }));
+        }
+        requests.push(on(TorrentAction::SetCategory { category }));
+    }
+    let only_in = |a: &[String], b: &[String]| {
+        a.iter()
+            .filter(|tag| !b.contains(tag))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let (add, remove) = (only_in(&tags, &torrent.tags), only_in(&torrent.tags, &tags));
+    if !remove.is_empty() {
+        requests.push(on(TorrentAction::RemoveTags { tags: remove }));
+    }
+    if !add.is_empty() {
+        requests.push(on(TorrentAction::AddTags { tags: add }));
+    }
+    requests
 }
 
 fn name_choice_key(choice: &mut NameChoice, key: KeyEvent, error: &mut Option<String>) -> Outcome {

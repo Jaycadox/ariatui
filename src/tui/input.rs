@@ -16,13 +16,26 @@ pub struct TextInput {
     value: String,
     /// Cursor position in characters, not bytes.
     cursor: usize,
+    /// Shown as dots.
+    secret: bool,
 }
 
 impl TextInput {
     pub fn new(value: impl Into<String>) -> Self {
         let value = value.into();
         let cursor = value.chars().count();
-        Self { value, cursor }
+        Self {
+            value,
+            cursor,
+            secret: false,
+        }
+    }
+
+    pub fn secret() -> Self {
+        Self {
+            secret: true,
+            ..Self::default()
+        }
     }
 
     pub fn value(&self) -> &str {
@@ -123,6 +136,7 @@ impl TextInput {
                     .chars()
                     .skip(skip)
                     .take(width)
+                    .map(|ch| if self.secret { '•' } else { ch })
                     .collect::<String>(),
             )
         };

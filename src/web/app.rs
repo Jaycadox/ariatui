@@ -64,6 +64,10 @@ const ASSETS: &[Asset] = assets![
     "activity.js",
     "speed.js",
     "settings.js",
+    "torrents.js",
+    "add.js",
+    "files.js",
+    "qbt-settings.js",
     "vendor/preact.js",
     "vendor/hooks.js",
     "vendor/htm.js",
@@ -519,7 +523,20 @@ fn directories_preview(snapshot: &Snapshot) -> Value {
         .take(40)
         .for_each(|parent| push(parent.display().to_string(), "recent"));
     entries.truncate(16);
-    json!({ "default": default, "directories": entries })
+    let qbt = &snapshot.qbittorrent;
+    json!({
+        "default": default,
+        "directories": entries,
+        "qbittorrent": {
+            "link": qbt.link,
+            "error": qbt.error,
+            "takes_torrents": qbt.takes_torrents,
+            "vpn": qbt.network.vpn.then_some(&qbt.network.interface),
+            "default_save_path": qbt.default_save_path,
+            "categories": qbt.categories,
+            "tags": qbt.tags,
+        },
+    })
 }
 
 /* ------------------------------------------------------------------------ */

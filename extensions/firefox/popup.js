@@ -3,10 +3,11 @@
 import { render } from "./vendor/preact.js";
 import { useEffect, useMemo, useRef, useState } from "./vendor/hooks.js";
 import {
-  filenameError, formatBytes, getPrefs, getRemotes, isDownloadableUrl, normalizeBatch, preview,
-  rankFilenames, setPrefs, settle, shortUrl, splitExtension,
+  fetchTorrentHere, filenameError, formatBytes, getPrefs, getRemotes, isDownloadableUrl, normalizeBatch, preview,
+  rankFilenames, request, setPrefs, settle, shortUrl, splitExtension,
 } from "./lib/common.js";
 import { Brand, Connect, Icon, Kbd, LiveDot, STATUS_TONE, Spinner, html, useDebounced } from "./ui/kit.js";
+import { FileTree, Monitor, NO_CHOICES, TorrentChoices } from "./torrents.js";
 
 const params = new URLSearchParams(location.search);
 const SESSION_ID = params.get("session");
@@ -266,6 +267,10 @@ function App() {
   const [destination, setDestination] = useState(null);
   const [failure, setFailure] = useState(null);
   const [reload, setReload] = useState(0);
+  const [choices, setChoices] = useState(NO_CHOICES);
+  // The .torrent behind the link: { meta, priorities, file? } | { error }
+  const [contents, setContents] = useState(null);
+  const [fetching, setFetching] = useState(false);
 
   /* boot: stored remotes + the session the background prepared */
   useEffect(() => {
@@ -285,6 +290,7 @@ function App() {
         setNameTouched(!!session.draft.nameTouched);
         setDirectoryValue(session.draft.directory ?? null);
         setBatch(session.draft.batch ?? "");
+        if (session.draft.choices) setChoices(session.draft.choices);
       }
       if (session?.error) setFailure(session.error);
       if (SESSION_ID && !session) setFailure("This download dialog expired. Use the menu on the link again.");
@@ -340,6 +346,33 @@ function App() {
   }, [conn.state]);
 
   const torrent = link.data?.kind === "magnet" || link.data?.kind === "torrent" || /^magnet:/i.test(settledUrl);
+  const qbt = directories.qbittorrent;
+  const toQbt = torrent && !!qbt?.takes_torrents;
+  const magnet = link.data?.kind === "magnet";
+
+  /* a link to a .torrent file: read it on the remote, so its files can be chosen */
+  const inspected = toQbt && link.data?.kind === "torrent" ? settledUrl : null;
+  const showContents = ({ data: meta }, file) => setContents({ meta, file, priorities: meta.files.map(() => 1) });
+  useEffect(() => {
+    setContents(null);
+    if (!inspected || !remote) return undefined;
+    let cancelled = false;
+    request(remote, "inspect_torrent", { url: inspected }).then((payload) => !cancelled && showContents(payload), (error) => !cancelled && setContents({ error: error.message }));
+    return () => { cancelled = true; };
+  }, [inspected, remote?.id, reload]);
+  const fetchHere = async () => {
+    setFetching(true);
+    try {
+      const file = await fetchTorrentHere(settledUrl);
+      showContents(await request(remote, "inspect_torrent", { file }), file);
+    } catch (error) {
+      setContents({ error: error.message });
+    } finally {
+      setFetching(false);
+    }
+  };
+  const setPriority = (indexes, priority) => setContents((now) => ({ ...now, priorities: now.priorities.map((value, index) => (indexes.includes(index) ? priority : value)) }));
+
   const ranked = useMemo(
     () => (urlValid ? rankFilenames({ url: settledUrl, linkText: boot?.session?.linkText, resolved: link.data }) : []),
     [settledUrl, urlValid, link.data, boot],
@@ -404,7 +437,9 @@ function App() {
   const nameProblem = torrent || !urlValid ? null : filenameError(name) || destination?.name_error || null;
   const destinationStale = destinationQuery !== JSON.stringify({ name: routingName, directory: directory?.trim() || null });
   const ready = !!remote && conn.state === "ok" && urlValid && link.state !== "invalid" && !nameProblem && !batchError
-    && !destination?.error && !(overridden && !directory.trim());
+    && (toQbt
+      ? qbt.link === "connected" && (!inspected || (!!contents?.meta && !contents.meta.already_added && contents.priorities.some(Boolean)))
+      : !destination?.error && !(overridden && !directory.trim()));
 
   const submit = async (event) => {
     event?.preventDefault();
@@ -413,11 +448,17 @@ function App() {
       remoteId: remote.id,
       url: settledUrl,
       filename: torrent ? null : name.trim(),
-      directory: overridden ? directory.trim() : null,
-      batch: normalizeBatch(batch),
+      directory: overridden && !toQbt ? directory.trim() : null,
+      batch: torrent ? null : normalizeBatch(batch),
+      paused: toQbt && choices.paused,
+      torrentFile: contents?.file || null,
+      torrent: toQbt ? {
+        category: choices.category || null, tags: choices.tags, sequential: choices.sequential, choose_files: magnet && choices.choose_files,
+        file_priorities: contents?.priorities?.some((priority) => priority !== 1) ? contents.priorities : null,
+      } : null,
       linkText: boot.session?.linkText,
       pageTitle: boot.session?.pageTitle,
-      draft: { name, nameTouched, directory, batch },
+      draft: { name, nameTouched, directory, batch, choices },
     };
     await browser.runtime.sendMessage({ type: "submit", job });
     closeDialog();
@@ -451,7 +492,9 @@ function App() {
     return html`<div class="dialog-shell"><div class="boot"><${Spinner} /></div></div>`;
   }
 
-  const fullPath = destination?.destination || "";
+  const category = qbt?.categories.find((entry) => entry.name === choices.category);
+  const fullPath = toQbt ? category?.save_path || qbt.default_save_path : destination?.destination || "";
+  const watching = !IN_WINDOW && !url.trim() && conn.state === "ok";
 
   return html`<form class="dialog-shell" onSubmit=${submit}>
     <header class="dialog-top">
@@ -478,23 +521,34 @@ function App() {
       </div>`}
 
       ${urlValid && html`<${SourceCard} url=${settledUrl} link=${link.data} linkState=${link.state}
-        torrentName=${torrent ? ranked[0]?.name : null} />`}
+        torrentName=${torrent ? contents?.meta?.name || ranked[0]?.name : null} />`}
       ${link.state === "invalid" && html`<div class="error-banner"><${Icon} name="alert" />${link.error}</div>`}
 
       ${conn.state !== "ok" && conn.state !== "checking" && html`<${Connect} remote=${remote} kind=${conn.state}
         message=${conn.message} onResolved=${onConnected} />`}
 
-      ${urlValid && conn.state !== "checking" && conn.state !== "ok" ? null : urlValid && html`<div class="form-fields">
+      ${urlValid && conn.state !== "checking" && conn.state !== "ok" ? null : urlValid && toQbt ? html`<div class="form-fields">
+        <div class="route-note"><${Icon} name=${qbt.vpn ? "shield" : "magnet"} size=${13} /><span>Goes to <b>qBittorrent</b>${qbt.vpn ? ` through ${qbt.vpn}` : ""}</span></div>
+        ${qbt.link !== "connected" && html`<div class="error-banner"><${Icon} name="alert" />${qbt.error || "qBittorrent isn't connected"}</div>`}
+        ${inspected && !contents && html`<span class="row muted small"><${Spinner} /> Reading the torrent…</span>`}
+        ${contents?.error && html`<div class="error-banner"><${Icon} name="alert" /><span class="grow">${contents.error}</span>
+          <button class="btn btn-secondary btn-sm" type="button" disabled=${fetching} onClick=${fetchHere} title="For sites that only give torrents to people who are signed in">Use my login</button></div>`}
+        ${contents?.meta?.already_added && html`<div class="error-banner"><${Icon} name="alert" />qBittorrent already has this torrent</div>`}
+        ${contents?.meta && !contents.meta.already_added && html`<${FileTree} onPriority=${setPriority}
+          files=${contents.meta.files.map((file, index) => ({ index, ...file, priority: contents.priorities[index] }))} />`}
+        <${TorrentChoices} qbt=${qbt} value=${choices} onChange=${setChoices} magnet=${magnet} />
+      </div>` : urlValid && html`<div class="form-fields">
         ${!torrent && html`<${NameField} name=${name} setName=${setName} touched=${nameTouched} ranked=${ranked} error=${nameTouched || destination?.name_error ? nameProblem : null}
           inputRef=${nameRef} onEnter=${submit} />`}
         <${DirectoryField} value=${directoryValue} overridden=${overridden} setDirectory=${setDirectory}
           resetDirectory=${() => setDirectoryValue(null)} directories=${directories.directories || []}
           destination=${destination} onEnter=${submit} />
-        <${BatchField} value=${batch} setValue=${setBatch} error=${batchError} />
+        ${!torrent && html`<${BatchField} value=${batch} setValue=${setBatch} error=${batchError} />`}
       </div>`}
     </div>
+    ${watching && html`<${Monitor} remote=${remote} onError=${setFailure} />`}
 
-    <footer class="dialog-foot">
+    ${!watching && html`<footer class="dialog-foot">
       ${urlValid && fullPath && conn.state === "ok"
         ? html`<div class=${`destination ${destinationStale ? "stale" : ""}`} title=${fullPath}>
             <${Icon} name="download" size=${12} /><span class="path mono"><bdi>${fullPath}</bdi></span></div>`
@@ -507,7 +561,7 @@ function App() {
           <${Icon} name="download" /> Download <${Kbd}>↵</${Kbd}>
         </button>
       </div>
-    </footer>
+    </footer>`}
   </form>`;
 }
 

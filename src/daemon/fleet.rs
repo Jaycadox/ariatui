@@ -217,7 +217,8 @@ pub async fn follow(handle: DaemonHandle) {
     }
 }
 
-fn normalize(input: &str) -> Result<String, ApiError> {
+/// Completes a typed address: a host with or without a scheme and port.
+pub fn normalize(input: &str) -> Result<String, ApiError> {
     let bad = || ApiError::invalid(format!("'{input}' is not a machine's name or address"));
     let has_scheme = input.contains("://");
     let text = match has_scheme {

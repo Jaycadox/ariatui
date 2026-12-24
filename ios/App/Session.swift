@@ -12,7 +12,15 @@ final class QueueModel: ObservableObject {
     fileprivate(set) var samples: [String: [Int64]] = [:]
 }
 
+/// qBittorrent's torrents.
+final class TorrentModel: ObservableObject {
+    @Published fileprivate(set) var items: [Torrent] = []
+    fileprivate(set) var samples: [String: [Int64]] = [:]
+}
+
 final class SpeedModel: ObservableObject {
+    /// AriaTUI's own downloads, without qBittorrent.
+    @Published fileprivate(set) var own = Throughput()
     @Published fileprivate(set) var now = Throughput()
     @Published fileprivate(set) var samples: [Int64] = []
 }
@@ -26,6 +34,7 @@ final class ConfigModel: ObservableObject {
     @Published fileprivate(set) var scheduler = Scheduler()
     @Published fileprivate(set) var routing = Routing()
     @Published fileprivate(set) var torrents = Torrents()
+    @Published fileprivate(set) var qbt = QbtStatus()
     @Published fileprivate(set) var webhook = Webhook()
     @Published fileprivate(set) var access = Access()
     @Published fileprivate(set) var engine = Engine()
@@ -55,6 +64,7 @@ final class Session: ObservableObject {
     @Published var toast: Toast?
 
     let queue = QueueModel()
+    let torrents = TorrentModel()
     let speed = SpeedModel()
     let history = HistoryModel()
     let config = ConfigModel()
@@ -154,6 +164,7 @@ final class Session: ObservableObject {
             link = .lost(error)
             // Speeds and times left are only true while connected.
             set(Throughput(), speed, \.now)
+            set(Throughput(), speed, \.own)
             set([:], queue, \.eta)
         }
         let work = DispatchWorkItem { [weak self] in self?.connect() }
@@ -195,7 +206,17 @@ final class Session: ObservableObject {
         set(event.warnings, config, \.warnings)
         if let client = event.client { set(Optional(client), config, \.client) }
 
-        set(event.throughput, speed, \.now)
+        set(event.qbt, config, \.qbt)
+        set(event.qbtTorrents ?? event.qbtDelta?.applied(to: torrents.items), torrents, \.items)
+
+        set(event.throughput, speed, \.own)
+        let stats = config.qbt.stats
+        set(Throughput(download: speed.own.download + stats.download, upload: speed.own.upload + stats.upload), speed, \.now)
+        var moving: [String: [Int64]] = [:]
+        for torrent in torrents.items where torrent.isMoving || torrents.samples[torrent.hash] != nil {
+            moving[torrent.hash] = ((torrents.samples[torrent.hash] ?? []) + [max(torrent.speed, torrent.uploadSpeed)]).suffix(Self.sampleCount)
+        }
+        torrents.samples = moving
         if speed.now.download > 0 || speed.samples.contains(where: { $0 > 0 }) {
             speed.samples = (speed.samples + [speed.now.download]).suffix(Self.sampleCount)
         }
@@ -229,6 +250,10 @@ final class Session: ObservableObject {
         config.scheduler = Scheduler()
         config.routing = Routing()
         config.torrents = Torrents()
+        config.qbt = QbtStatus()
+        torrents.items = []
+        torrents.samples = [:]
+        speed.own = Throughput()
         config.webhook = Webhook()
         config.access = Access()
         config.engine = Engine()
@@ -252,7 +277,7 @@ final class Session: ObservableObject {
             torrents: config.torrents, routing: config.routing, webhook: config.webhook,
             access: config.access, throughput: nil, queue: queue.queue, current: queue.items,
             history: history.items, historyID: historyID, eta: nil, client: config.client,
-            warnings: config.warnings
+            warnings: config.warnings, qbt: config.qbt, qbtTorrents: torrents.items
         )
         let url = Self.cacheURL(device)
         let task = UIApplication.shared.beginBackgroundTask()
@@ -298,6 +323,20 @@ final class Session: ObservableObject {
             return false
         }
     }
+
+    /// Do something to torrents in qBittorrent.
+    @discardableResult
+    func act(_ hashes: [String], _ action: String, _ fields: [String: Any] = [:], done: String? = nil) async -> Bool {
+        await perform("torrents", fields.merging(["hashes": hashes, "action": action]) { $1 }, done: done)
+    }
+
+    func torrents(_ hashes: [String], _ action: String, _ fields: [String: Any] = [:], done: String? = nil) {
+        guard !hashes.isEmpty else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        Task { await act(hashes, action, fields, done: done) }
+    }
+
+    func toggle(_ torrent: Torrent) { torrents([torrent.hash], torrent.isStopped ? "start" : "stop") }
 
     func run(_ method: String, _ params: [String: Any]? = nil, done: String? = nil) {
         Task { await perform(method, params, done: done) }

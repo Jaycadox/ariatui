@@ -117,7 +117,8 @@ function MibInput({ value, disabled, onChange }) {
     onInput=${(event) => onChange(event.target.value === "" ? NaN : Number(event.target.value))} />`;
 }
 
-export function TorrentsPage() {
+/** Torrents AriaTUI downloads itself, without qBittorrent. */
+export function BuiltInTorrents() {
   const { torrents } = useStore(appState);
   const server = { mode: torrents.mode, head_size_mib: torrents.head_size_mib, tail_size_mib: torrents.tail_size_mib };
   const [draft, setDraft] = useDraft(server);
@@ -131,7 +132,7 @@ export function TorrentsPage() {
 
   return html`<div class="col" style="gap:10px">
     <${Card}>
-      <${CardHead} title="Streaming priority" desc="Applies to new magnets and .torrent links"><${SaveState} status=${status} /></${CardHead}>
+      <${CardHead} title="Built-in engine" desc="How torrents download when they don't go to qBittorrent"><${SaveState} status=${status} /></${CardHead}>
       <div class="card-body row wrap" style="gap:14px;align-items:flex-start">
         <div class="col">
           <span class="field-label">Mode</span>
@@ -148,7 +149,7 @@ export function TorrentsPage() {
       </div>
     </${Card}>
     <${Card}>
-      <${CardHead} title="Torrents" desc=${plural(torrents.downloads.length, "torrent")} />
+      <${CardHead} title="Built-in torrents" desc=${plural(torrents.downloads.length, "torrent")} />
       ${torrents.downloads.length === 0 ? html`<${Empty} icon="magnet" title="No torrents">Add a magnet link from Downloads.</${Empty}>`
         : html`<div style="overflow-x:auto"><table class="table">
           <thead><tr><th>Name</th><th>Status</th><th style="width:160px">Progress</th><th class="r">Speed</th><th class="r">Peers</th><th>Pieces</th></tr></thead>

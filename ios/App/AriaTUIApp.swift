@@ -20,6 +20,7 @@ struct AriaTUIApp: App {
                 .environmentObject(store)
                 .environmentObject(session)
                 .environmentObject(session.queue)
+                .environmentObject(session.torrents)
                 .environmentObject(session.speed)
                 .environmentObject(session.history)
                 .environmentObject(session.config)
@@ -36,11 +37,12 @@ struct AriaTUIApp: App {
 
 struct RootView: View {
     enum Sheet: Identifiable {
-        case add(String), pair(PairingLink)
+        case add(String), torrent(URL), pair(PairingLink)
 
         var id: String {
             switch self {
             case .add(let text): return "add \(text)"
+            case .torrent(let url): return "torrent \(url)"
             case .pair(let link): return "pair \(link.url)"
             }
         }
@@ -58,6 +60,8 @@ struct RootView: View {
                 TabView {
                     DownloadsView(add: { sheet = .add("") })
                         .tabItem { Label("Downloads", systemImage: "arrow.down.circle.fill") }
+                    TorrentsTab(add: { sheet = .add("") })
+                        .tabItem { Label("Torrents", systemImage: "point.3.connected.trianglepath.dotted") }
                     HistoryView()
                         .tabItem { Label("History", systemImage: "clock.fill") }
                     SpeedView()
@@ -73,6 +77,7 @@ struct RootView: View {
             Group {
                 switch sheet {
                 case .add(let text): AddSheet(text: text)
+                case .torrent(let url): AddSheet(text: "", file: url)
                 case .pair(let link): PairSheet(link: link, store: store)
                 }
             }
@@ -83,6 +88,8 @@ struct RootView: View {
                 sheet = .pair(link)
             } else if url.scheme == "magnet" {
                 sheet = .add(url.absoluteString)
+            } else if url.isFileURL {
+                sheet = .torrent(url)
             }
         }
     }
@@ -94,6 +101,7 @@ private struct AddSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var model: AddModel?
     let text: String
+    var file: URL?
 
     var body: some View {
         NavigationView {
@@ -117,7 +125,12 @@ private struct AddSheet: View {
             }
         }
         .navigationViewStyle(.stack)
-        .onAppear { if model == nil { model = AddModel(text: text, device: session.device) } }
+        .onAppear {
+            guard model == nil else { return }
+            let model = AddModel(text: text, device: session.device)
+            if let file = file { model.open([file]) }
+            self.model = model
+        }
     }
 }
 

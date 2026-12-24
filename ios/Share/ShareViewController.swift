@@ -4,10 +4,12 @@ import UniformTypeIdentifiers
 /// The share sheet: takes the shared links and adds them to a device.
 @objc(ShareViewController)
 final class ShareViewController: UIViewController {
+    private static let torrent = "org.bittorrent.torrent"
+
     override func viewDidLoad() {
         super.viewDidLoad()
         let root = ShareView(
-            load: { [weak self] in await self?.sharedText() ?? "" },
+            load: { [weak self] in await self?.shared() ?? ("", []) },
             close: { [weak self] in self?.extensionContext?.completeRequest(returningItems: nil) }
         )
         let host = UIHostingController(rootView: root)
@@ -20,12 +22,16 @@ final class ShareViewController: UIViewController {
 
     /// Everything shared, as text to look for links in. Apps often attach the
     /// same page as both a URL and text; `Links.find` drops the repeats.
-    private func sharedText() async -> String {
+    private func shared() async -> (text: String, torrents: [URL]) {
         let items = extensionContext?.inputItems as? [NSExtensionItem] ?? []
         var urls: [String] = []
         var texts: [String] = []
+        var torrents: [URL] = []
         for provider in items.flatMap({ $0.attachments ?? [] }) {
-            if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
+            if provider.hasItemConformingToTypeIdentifier(Self.torrent) {
+                let item = try? await provider.loadItem(forTypeIdentifier: Self.torrent)
+                if let url = item as? URL { torrents.append(url) }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
                 let item = try? await provider.loadItem(forTypeIdentifier: UTType.url.identifier)
                 if let url = item as? URL, Links.isDownloadable(url) { urls.append(url.absoluteString) }
             } else if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
@@ -34,22 +40,23 @@ final class ShareViewController: UIViewController {
             }
         }
         // Text next to a URL is usually its title or a caption.
-        return (urls.isEmpty ? texts : urls).joined(separator: " ")
+        return ((urls.isEmpty ? texts : urls).joined(separator: " "), torrents)
     }
 }
 
 private struct ShareView: View {
-    let load: () async -> String
+    let load: () async -> (text: String, torrents: [URL])
     let close: () -> Void
 
     @StateObject private var store = DeviceStore()
     @State private var model: AddModel?
+    @State private var opensFiles = false
 
     var body: some View {
         NavigationView {
             Group {
                 if let model = model {
-                    ShareForm(model: model, store: store, close: close)
+                    ShareForm(model: model, store: store, opensFiles: opensFiles, close: close)
                 } else {
                     ProgressView()
                 }
@@ -64,7 +71,11 @@ private struct ShareView: View {
         .tint(.primary)
         .task {
             guard model == nil else { return }
-            model = AddModel(text: await load(), device: store.selected)
+            let shared = await load()
+            let model = AddModel(text: shared.torrents.isEmpty ? shared.text : "", device: store.selected)
+            model.open(shared.torrents)
+            opensFiles = !shared.torrents.isEmpty
+            self.model = model
         }
     }
 }
@@ -72,6 +83,7 @@ private struct ShareView: View {
 private struct ShareForm: View {
     @ObservedObject var model: AddModel
     let store: DeviceStore
+    let opensFiles: Bool
     let close: () -> Void
 
     /// Quick send falls back to the form as soon as anything goes wrong.
@@ -101,8 +113,8 @@ private struct ShareForm: View {
     @ViewBuilder private var content: some View {
         if store.devices.isEmpty {
             message("No devices yet", "Open AriaTUI and add the machine you want to download to.", icon: "desktopcomputer")
-        } else if model.links.isEmpty {
-            message("No link to download", "AriaTUI takes web, FTP and magnet links.", icon: "link")
+        } else if model.links.isEmpty, !opensFiles {
+            message("No link to download", "AriaTUI takes web, FTP and magnet links, and .torrent files.", icon: "link")
         } else if case .sent(let name) = model.sending {
             message("Added to \(model.device?.name ?? "")", name, icon: "checkmark.circle.fill", tint: .flow)
         } else if isQuick {

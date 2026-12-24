@@ -16,6 +16,7 @@ use crate::{
         forms::{Form, Input},
         keys::{FORM_KEYS, GLOBAL_KEYS},
         modal::{CancelChoice, Confirm, Modal, ModalState, NameChoice, Search, SyncChoice},
+        servers::{ServerList, ServerRow},
         widgets::{ACCENT, BOLD, DIM, ERROR, OK, WARN, key_hints, panel, popup},
     },
     units::format_bytes,
@@ -33,6 +34,12 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, app: &App, state: &ModalState) {
         Modal::Search(search) => draw_search(frame, area, search),
         Modal::Pair(via) => draw_pair(frame, area, app, *via),
         Modal::Sync(choice) => draw_sync(frame, area, app, state, choice),
+        Modal::Servers(list) => draw_servers(frame, area, app, list),
+        Modal::Files(choice) => super::torrents::draw_files(frame, area, app, choice),
+        Modal::Preferences(list) => super::torrents::draw_preferences(frame, area, state, list),
+        Modal::Remove {
+            name, delete_files, ..
+        } => draw_remove(frame, area, state, name, *delete_files),
         Modal::Help => draw_help(frame, area, app),
     }
 }
@@ -369,6 +376,105 @@ fn draw_cancel(frame: &mut Frame<'_>, area: Rect, state: &ModalState, choice: &C
     );
 }
 
+fn draw_servers(frame: &mut Frame<'_>, area: Rect, app: &App, list: &ServerList) {
+    let rows = app.server_rows(list);
+    let inner = frame_popup(frame, area, "Servers".into(), rows.len() as u16 + 5);
+    let mut lines = vec![
+        Line::from(Span::styled("Manage another AriaTUI from here.", DIM)),
+        Line::default(),
+    ];
+    for (index, row) in rows.iter().enumerate() {
+        let (name, note, open) = match row {
+            ServerRow::ThisMachine => (
+                "This machine".to_string(),
+                String::new(),
+                app.server().is_none(),
+            ),
+            ServerRow::Saved(server) => (
+                server.name.clone(),
+                server.url.clone(),
+                app.server() == Some(server),
+            ),
+            ServerRow::Found(server) => (
+                server.name.clone(),
+                "found on your tailnet".to_string(),
+                false,
+            ),
+        };
+        let selected = index == list.selected;
+        lines.push(Line::from(vec![
+            Span::styled(if selected { "› " } else { "  " }, Style::new().fg(ACCENT)),
+            Span::styled(if open { "● " } else { "  " }, OK),
+            Span::styled(
+                format!("{name:<24} "),
+                if selected { BOLD } else { Style::new() },
+            ),
+            Span::styled(note, DIM),
+        ]));
+    }
+    lines.push(Line::from(Span::styled(
+        if list.found.is_none() {
+            "  Looking for others…"
+        } else {
+            ""
+        },
+        DIM,
+    )));
+    let mut keys = vec![("enter", "open"), ("a", "add")];
+    if matches!(rows.get(list.selected), Some(ServerRow::Saved(_))) {
+        keys.push(("x", "remove"));
+    }
+    keys.push(("esc", "close"));
+    lines.push(Line::default());
+    lines.push(Line::from(key_hints(&keys)).style(DIM));
+    frame.render_widget(Paragraph::new(Text::from(lines)), inner);
+}
+
+fn draw_remove(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &ModalState,
+    name: &str,
+    delete_files: bool,
+) {
+    let error = error_height(state);
+    let inner = frame_popup(frame, area, "Remove torrent".into(), 6 + error);
+    let option = |selected: bool, text: &'static str| {
+        Line::from(vec![
+            Span::styled(
+                if selected { "(•) " } else { "( ) " },
+                if selected {
+                    Style::new().fg(ACCENT)
+                } else {
+                    DIM
+                },
+            ),
+            Span::styled(text, if selected { BOLD } else { Style::new() }),
+        ])
+    };
+    let [body, error_area, keys] = Layout::vertical([
+        Constraint::Length(5),
+        Constraint::Length(error),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    let lines = vec![
+        Line::from(Span::styled(name.to_string(), BOLD)),
+        Line::default(),
+        option(!delete_files, "Keep the files"),
+        option(delete_files, "Delete the files too; this can't be undone"),
+    ];
+    frame.render_widget(Paragraph::new(Text::from(lines)), body);
+    frame.render_widget(error_paragraph(state), error_area);
+    frame.render_widget(
+        footer(
+            state,
+            &[("↑/↓", "choose"), ("enter", "remove"), ("esc", "back")],
+        ),
+        keys,
+    );
+}
+
 fn draw_confirm(frame: &mut Frame<'_>, area: Rect, confirm: &Confirm) {
     let message = wrapped_height(&confirm.message, inner_width());
     let inner = frame_popup(frame, area, confirm.title.into(), message + 2);
@@ -564,7 +670,7 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect, app: &App) {
         lines.push(Line::default());
         lines
     }
-    let mut lines = section(format!("{} tab", app.tab.title()), app.tab.keys());
+    let mut lines = section(format!("{} tab", app.tab.title()), app.keys());
     lines.extend(section("Everywhere".into(), GLOBAL_KEYS));
     lines.extend(section("In dialogs".into(), FORM_KEYS));
     lines.pop();

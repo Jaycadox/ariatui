@@ -2,12 +2,15 @@
 //! receive everything again every second.
 //!
 //! The first event is the whole state. Each later one is named `delta` and
-//! holds only the top-level keys that changed. The two download lists change
-//! item by item instead, under `<list>_delta`:
+//! holds only the top-level keys that changed. The two download lists and
+//! qBittorrent's torrents (known by `hash`) change item by item instead, under
+//! `<list>_delta`:
 //!
 //! ```json
 //! {"order": ["gid", "..."], "changed": [{"gid": "...", "...": "..."}]}
 //! ```
+//!
+//! A torrent that was already there comes with only its changed fields.
 //!
 //! `order` is absent while the same downloads are in the same places. A client
 //! that reconnects can name the `history_id` it still holds, and the first
@@ -22,10 +25,31 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::app::{describe, eta_seconds};
-use crate::api::{DownloadItem, Snapshot, WebClient};
+use crate::{
+    api::{DownloadItem, Snapshot, WebClient},
+    qbt::model::Torrent,
+};
 
 const CURRENT: &str = "current_downloads";
 const HISTORY: &str = "history_downloads";
+const TORRENTS: &str = "qbt_torrents";
+
+/// Something a list can be updated by.
+trait Keyed: PartialEq + serde::Serialize {
+    fn key(&self) -> &str;
+}
+
+impl Keyed for DownloadItem {
+    fn key(&self) -> &str {
+        &self.gid
+    }
+}
+
+impl Keyed for Torrent {
+    fn key(&self) -> &str {
+        &self.hash
+    }
+}
 
 #[derive(Debug, PartialEq)]
 pub enum Message {
@@ -97,6 +121,16 @@ impl DeltaStream {
                 };
             }
         }
+        let (old, new) = (&sent.snapshot.qbt_torrents, &snapshot.qbt_torrents);
+        if old != new {
+            match list_delta(old, new) {
+                Some(mut changes) => {
+                    trim_unchanged(&mut changes, old);
+                    delta.insert(format!("{TORRENTS}_delta"), changes)
+                }
+                None => delta.insert(TORRENTS.into(), json!(new)),
+            };
+        }
         self.sent = Some(Sent {
             snapshot: snapshot.clone(),
             keys,
@@ -110,6 +144,7 @@ impl DeltaStream {
         keys.insert("history_id".into(), json!(id));
         let mut full = keys.clone();
         full.insert(CURRENT.into(), json!(snapshot.current_downloads));
+        full.insert(TORRENTS.into(), json!(snapshot.qbt_torrents));
         if self.known_history.as_deref() != Some(&id) {
             full.insert(HISTORY.into(), json!(snapshot.history_downloads));
         }
@@ -128,32 +163,30 @@ impl DeltaStream {
         };
         keys.remove(CURRENT);
         keys.remove(HISTORY);
+        keys.remove(TORRENTS);
         keys
     }
 }
 
 /// `None` when repeated gids make the items impossible to tell apart.
-fn list_delta(old: &[DownloadItem], new: &[DownloadItem]) -> Option<Value> {
+fn list_delta<T: Keyed>(old: &[T], new: &[T]) -> Option<Value> {
     let known = old
         .iter()
-        .map(|item| (item.gid.as_str(), item))
+        .map(|item| (item.key(), item))
         .collect::<HashMap<_, _>>();
-    let unique = new
-        .iter()
-        .map(|item| item.gid.as_str())
-        .collect::<HashSet<_>>();
+    let unique = new.iter().map(|item| item.key()).collect::<HashSet<_>>();
     if unique.len() != new.len() || known.len() != old.len() {
         return None;
     }
     let changed = new
         .iter()
-        .filter(|item| known.get(item.gid.as_str()) != Some(item))
+        .filter(|item| known.get(item.key()) != Some(item))
         .collect::<Vec<_>>();
     let mut delta = json!({ "changed": changed });
-    let gids = |items: &[DownloadItem]| {
+    let gids = |items: &[T]| {
         items
             .iter()
-            .map(|item| item.gid.clone())
+            .map(|item| item.key().to_string())
             .collect::<Vec<_>>()
     };
     let order = gids(new);
@@ -161,6 +194,22 @@ fn list_delta(old: &[DownloadItem], new: &[DownloadItem]) -> Option<Value> {
         delta["order"] = json!(order);
     }
     Some(delta)
+}
+
+/// Leave only the fields that changed, and the hash. There can be hundreds of
+/// torrents whose peer counts move all the time.
+fn trim_unchanged(changes: &mut Value, old: &[Torrent]) {
+    let known = old
+        .iter()
+        .map(|torrent| (torrent.hash.as_str(), torrent))
+        .collect::<HashMap<_, _>>();
+    for item in changes["changed"].as_array_mut().into_iter().flatten() {
+        let before = item["hash"].as_str().and_then(|hash| known.get(hash));
+        if let (Some(before), Value::Object(fields)) = (before, item) {
+            let before = json!(before);
+            fields.retain(|key, value| key == "hash" || before[key.as_str()] != *value);
+        }
+    }
 }
 
 /// Names one exact history, so a client can say it has it.
@@ -259,6 +308,28 @@ mod tests {
             panic!("expected everything first");
         };
         assert!(body.contains(HISTORY));
+    }
+
+    #[test]
+    fn torrents_send_only_their_changed_fields() {
+        let mut stream = DeltaStream::new(client(), None);
+        let torrent = |hash: &str| Torrent {
+            hash: hash.into(),
+            name: "Name".into(),
+            ..Default::default()
+        };
+        let mut snapshot = Snapshot {
+            qbt_torrents: vec![torrent("a"), torrent("b")],
+            ..Default::default()
+        };
+        stream.next(&Arc::new(snapshot.clone()));
+        snapshot.qbt_torrents[0].seeds = 3;
+        snapshot.qbt_torrents.push(torrent("c"));
+        let body = delta(stream.next(&Arc::new(snapshot)));
+        let changes = &body["qbt_torrents_delta"];
+        assert_eq!(changes["changed"][0], json!({ "hash": "a", "seeds": 3 }));
+        assert_eq!(changes["changed"][1]["name"], "Name");
+        assert_eq!(changes["order"], json!(["a", "b", "c"]));
     }
 
     #[test]

@@ -8,20 +8,27 @@ use std::{
     time::{Duration, Instant},
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use color_eyre::eyre::{Result, bail};
 use serde_json::{Value, json};
 
 use crate::{
     api::{
         AddDownload, ApiError, BatchTarget, DownloadItem, DownloadStatus, Machine, PairVia,
-        Payload, Request, RoutingPatch, ScheduleSync, SettingsPatch, Snapshot, SyncDirection,
-        TorrentStreamingPatch, WebUiPatch, WebUiSnapshot, WebhookPatch, WeekdaySchedule,
+        Payload, QbtPatch, Request, RoutingPatch, ScheduleSync, SettingsPatch, Snapshot,
+        SyncDirection, TorrentDownloadSnapshot, TorrentStreamingPatch, WebUiPatch, WebUiSnapshot,
+        WebhookPatch, WeekdaySchedule,
     },
     cli::*,
     client::DaemonClient,
     paths::AppPaths,
+    qbt::model::{
+        LabelChange, PreferenceGroup, QbtLink, QbtLogin, Torrent, TorrentAction, TorrentOptions,
+    },
     routing::{self, RoutingRule},
+    servers::{self, Server, ServerBook},
     state::{Limit, SpeedMode, TorrentStreamingMode},
+    tui::{parse_preference, preference_text},
     units,
     web::pairing,
     webhook::PingMode,
@@ -85,6 +92,15 @@ impl Ctl {
         Ok(())
     }
 
+    /// A typed folder as the daemon should see it. On another server only
+    /// that server knows what `~` is.
+    fn folder(&self, input: &str) -> Result<String> {
+        match self.client.socket() {
+            Some(_) => absolute_path(input),
+            None => Ok(input.trim().to_string()),
+        }
+    }
+
     async fn snapshot(&self) -> Result<Snapshot> {
         Ok(self.client.snapshot().await?)
     }
@@ -124,13 +140,13 @@ impl Ctl {
 }
 
 pub async fn run(cli: &Cli, paths: &AppPaths, command: Commands) -> Result<()> {
+    let wait = parse_duration(&cli.timeout)?;
+    let socket = cli.socket.as_ref().unwrap_or(&paths.socket_path);
     let ctl = Ctl {
-        client: DaemonClient::new(
-            cli.socket
-                .clone()
-                .unwrap_or_else(|| paths.socket_path.clone()),
-            parse_duration(&cli.timeout)?,
-        ),
+        client: match &cli.server {
+            Some(input) => DaemonClient::remote(find_server(paths, input).await?, wait),
+            None => DaemonClient::new(socket, wait),
+        },
         format: output_format(cli),
     };
     match command {
@@ -171,20 +187,93 @@ pub async fn run(cli: &Cli, paths: &AppPaths, command: Commands) -> Result<()> {
         Commands::Schedule { command } => schedule(&ctl, command).await,
         Commands::Route { command } => route(&ctl, command).await,
         Commands::Torrent { command } => torrent(&ctl, command).await,
+        Commands::Qbittorrent { command } => qbittorrent(&ctl, command).await,
         Commands::Web { command } => web(&ctl, command).await,
         Commands::Webhook { command } => webhook(&ctl, command).await,
+        Commands::Server { command } => server(&ctl, paths, command).await,
         Commands::Ui | Commands::Daemon | Commands::Service { .. } => {
             unreachable!("not a control command")
         }
     }
 }
 
+/// The server a name or address stands for.
+pub async fn find_server(paths: &AppPaths, input: &str) -> Result<Server> {
+    let book = ServerBook::load(&paths.servers_file);
+    match book.find(input) {
+        Some(server) => Ok(server.clone()),
+        None => Ok(servers::identify(input, "").await?),
+    }
+}
+
+async fn server(ctl: &Ctl, paths: &AppPaths, command: ServerCommands) -> Result<()> {
+    let mut book = ServerBook::load(&paths.servers_file);
+    match command {
+        ServerCommands::List => {
+            // Without a daemon here there are still the saved ones.
+            let found = match ctl.client.request(Request::FindMachines).await {
+                Ok(reply) => match reply.payload {
+                    Some(Payload::Machines(machines)) => machines,
+                    _ => Vec::new(),
+                },
+                Err(_) => Vec::new(),
+            };
+            let new = found
+                .iter()
+                .filter(|machine| {
+                    !book
+                        .servers
+                        .iter()
+                        .any(|server| server.device_id == machine.device_id)
+                })
+                .collect::<Vec<_>>();
+            let data = json!({ "servers": book.servers, "found": new });
+            ctl.emit("server.list", data, || {
+                let mut lines = Vec::new();
+                for server in &book.servers {
+                    lines.push(format!("{:<24} {}", server.name, server.url));
+                }
+                for machine in &new {
+                    lines.push(format!(
+                        "{:<24} {}  (found; not saved)",
+                        machine.name, machine.url
+                    ));
+                }
+                if lines.is_empty() {
+                    lines.push("No other servers. Add one with `ariatui server add`.".into());
+                }
+                lines.join("\n")
+            })
+        }
+        ServerCommands::Add { address, name } => {
+            let server = servers::identify(&address, &name).await?;
+            book.add(server.clone());
+            book.save(&paths.servers_file)?;
+            ctl.emit("server.add", serde_json::to_value(&server)?, || {
+                format!(
+                    "Saved {name}. Manage it with `ariatui --server {name}`, or press M in the TUI.",
+                    name = server.name
+                )
+            })
+        }
+        ServerCommands::Remove { name } => {
+            if !book.remove(&name) {
+                bail!(ApiError::not_found(format!("no server is called '{name}'")));
+            }
+            book.save(&paths.servers_file)?;
+            ctl.emit("server.remove", json!({ "name": name }), || {
+                format!("Removed {name}.")
+            })
+        }
+    }
+}
+
 async fn doctor(ctl: &Ctl, paths: &AppPaths) -> Result<()> {
-    let socket = ctl.client.socket();
+    let place = ctl.client.place();
     let probe = ctl.client.snapshot().await;
     let data = json!({
-        "socket": socket,
-        "socket_exists": socket.exists(),
+        "socket": place,
+        "socket_exists": ctl.client.socket().is_none_or(Path::exists),
         "config_path": paths.config_file,
         "state_path": paths.state_file,
         "daemon_reachable": probe.is_ok(),
@@ -195,7 +284,7 @@ async fn doctor(ctl: &Ctl, paths: &AppPaths) -> Result<()> {
     ctl.emit("doctor", data, || match &probe {
         Ok(snapshot) => format!(
             "OK    daemon reachable at {}\n{}    aria2 is {:?}{}\nWarnings: {}",
-            socket.display(),
+            place,
             if snapshot.aria2.last_error.is_some() {
                 "WARN"
             } else {
@@ -210,11 +299,7 @@ async fn doctor(ctl: &Ctl, paths: &AppPaths) -> Result<()> {
                 .unwrap_or_default(),
             join_or_none(&snapshot.warnings),
         ),
-        Err(error) => format!(
-            "FAIL  {}\nSocket checked: {}",
-            error.message,
-            socket.display()
-        ),
+        Err(error) => format!("FAIL  {}\nChecked: {}", error.message, place),
     })
 }
 
@@ -307,17 +392,47 @@ async fn batch(ctl: &Ctl, file: &Path, stop_on_error: bool) -> Result<()> {
 /* Downloads                                                                */
 /* ------------------------------------------------------------------------ */
 
+/// A priority per file of a torrent that isn't added yet, keeping only some.
+async fn only_files(ctl: &Ctl, source: &str, wanted: &[usize]) -> Result<Vec<u8>> {
+    let request = Request::InspectTorrent {
+        url: source.to_string(),
+        file: None,
+    };
+    let Some(Payload::TorrentMeta(meta)) = ctl.send(request).await?.payload else {
+        bail!("the daemon did not read the torrent");
+    };
+    if let Some(index) = wanted.iter().find(|index| **index >= meta.files.len()) {
+        bail!(ApiError::invalid(format!(
+            "the torrent has no file {index}"
+        )));
+    }
+    let keep = |index| u8::from(wanted.contains(&index));
+    Ok((0..meta.files.len()).map(keep).collect())
+}
+
 async fn download(ctl: &Ctl, command: DownloadCommands) -> Result<()> {
     match command {
         DownloadCommands::Add(args) => {
+            let mut torrent = TorrentOptions {
+                to: args.to,
+                category: args.category.clone(),
+                tags: args.tags.clone(),
+                sequential: args.sequential,
+                ..Default::default()
+            };
+            if !args.files.is_empty() {
+                torrent.file_priorities = Some(only_files(ctl, &args.url, &args.files).await?);
+            }
             let add = AddDownload {
                 options: aria2_options(&args)?,
                 url: args.url,
                 filename: args.output_name,
-                directory: args.dir.as_deref().map(absolute_path).transpose()?,
+                directory: args.dir.as_deref().map(|dir| ctl.folder(dir)).transpose()?,
                 batch: args.batch,
                 paused: args.paused,
                 idempotency_key: args.idempotency_key,
+                torrent_file: None,
+                torrent,
             };
             if args.dry_run {
                 return ctl.emit(
@@ -361,17 +476,13 @@ async fn download(ctl: &Ctl, command: DownloadCommands) -> Result<()> {
         }
         DownloadCommands::List(args) => {
             let snapshot = ctl.snapshot().await?;
-            emit_items(
-                ctl,
-                "download.list",
-                filter(&snapshot.current_downloads, &args),
-            )
+            emit_items(ctl, "download.list", filter(&unfinished(&snapshot), &args))
         }
         DownloadCommands::Show(selector) => {
             let snapshot = ctl.snapshot().await?;
             let item = select(&snapshot, &selector)?;
-            ctl.emit("download.show", serde_json::to_value(item)?, || {
-                human_item(item)
+            ctl.emit("download.show", serde_json::to_value(&item)?, || {
+                human_item(&item)
             })
         }
         DownloadCommands::Files(selector) => files(ctl, &selector).await,
@@ -527,8 +638,8 @@ async fn wait(ctl: &Ctl, selector: &Selector, until: &str, max: Duration) -> Res
         };
         let item = select(&snapshot, selector)?;
         if wanted.iter().any(|status| status == item.status.as_str()) {
-            return ctl.emit("download.wait", serde_json::to_value(item)?, || {
-                human_item(item)
+            return ctl.emit("download.wait", serde_json::to_value(&item)?, || {
+                human_item(&item)
             });
         }
     }
@@ -606,8 +717,8 @@ async fn history(ctl: &Ctl, command: HistoryCommands) -> Result<()> {
                 ..Default::default()
             };
             let item = select(&history, &selector)?;
-            ctl.emit("history.show", serde_json::to_value(item)?, || {
-                human_item(item)
+            ctl.emit("history.show", serde_json::to_value(&item)?, || {
+                human_item(&item)
             })
         }
         HistoryCommands::Remove(selector) => {
@@ -959,27 +1070,331 @@ async fn route(ctl: &Ctl, command: RouteCommands) -> Result<()> {
     ctl.settings(patch, message).await
 }
 
+/// The hashes of torrents given by name, by the start of a hash, or as `all`.
+fn hashes(snapshot: &Snapshot, wanted: &[String]) -> Result<Vec<String>> {
+    if wanted == ["all"] {
+        return Ok(vec!["all".into()]);
+    }
+    let mut found = Vec::new();
+    for text in wanted {
+        let text = crate::qbt::model::hash_of(text).unwrap_or(text);
+        let exact = |torrent: &&Torrent| torrent.name == *text || torrent.hash == *text;
+        let start = |torrent: &&Torrent| {
+            text.len() >= 4 && torrent.hash.starts_with(&text.to_ascii_lowercase())
+        };
+        let torrents = || snapshot.qbt_torrents.iter();
+        let mut matches = torrents().filter(exact).collect::<Vec<_>>();
+        if matches.is_empty() {
+            matches = torrents().filter(start).collect();
+        }
+        match matches.as_slice() {
+            [torrent] => found.push(torrent.hash.clone()),
+            [] => bail!(ApiError::not_found(format!("no torrent matches '{text}'"))),
+            _ => bail!(ApiError::invalid(format!(
+                "several torrents match '{text}'; use the hash"
+            ))),
+        }
+    }
+    Ok(found)
+}
+
+fn human_torrent(torrent: &Torrent) -> String {
+    let speed = match (torrent.download_speed_bps, torrent.upload_speed_bps) {
+        (0, 0) => String::new(),
+        (0, up) => format!("  ↑ {}", units::format_bytes_per_sec(up)),
+        (down, _) => format!(
+            "  ↓ {}  {}",
+            units::format_bytes_per_sec(down),
+            units::format_eta(torrent.eta_seconds)
+        ),
+    };
+    format!(
+        "{}  {:<13} {:>4} {:>10}  {}{speed}",
+        &torrent.hash[..8.min(torrent.hash.len())],
+        torrent.state.label(),
+        units::format_percent(torrent.progress()),
+        units::format_bytes(torrent.total_bytes),
+        torrent.name,
+    )
+}
+
+/// `global`, `none`, or a number, the way qBittorrent wants it.
+fn seed_limit(text: &str) -> Result<f64> {
+    match text {
+        "global" => Ok(-2.0),
+        "none" | "unlimited" => Ok(-1.0),
+        text => match text.parse::<f64>() {
+            Ok(number) if number >= 0.0 => Ok(number),
+            _ => bail!(ApiError::invalid("use a number, none, or global")),
+        },
+    }
+}
+
+async fn on_torrents(
+    ctl: &Ctl,
+    snapshot: &Snapshot,
+    wanted: &[String],
+    action: TorrentAction,
+    verb: &str,
+) -> Result<()> {
+    let hashes = hashes(snapshot, wanted)?;
+    ctl.send(Request::Torrents {
+        hashes: hashes.clone(),
+        action,
+    })
+    .await?;
+    ctl.emit(
+        "torrent.update",
+        json!({ "hashes": hashes }),
+        || match hashes.as_slice() {
+            [one] if one != "all" => format!("Torrent {verb}."),
+            [_] => format!("All torrents {verb}."),
+            many => format!("{} torrents {verb}.", many.len()),
+        },
+    )
+}
+
 async fn torrent(ctl: &Ctl, command: TorrentCommands) -> Result<()> {
     let snapshot = ctl.snapshot().await?;
+    let s = &snapshot;
+    let flag = |off: bool, yes: &'static str, no: &'static str| if off { no } else { yes };
     match command {
-        TorrentCommands::Show(selector) => {
-            let item = select(&snapshot, &selector)?;
-            let torrent = snapshot
-                .torrents
-                .downloads
+        TorrentCommands::List {
+            state,
+            category,
+            tag,
+            name,
+        } => {
+            let name = name.map(|name| name.to_lowercase());
+            let torrents = s
+                .qbt_torrents
                 .iter()
-                .find(|torrent| torrent.gid == item.gid)
-                .ok_or_else(|| ApiError::invalid(format!("{} is not a torrent", item.name)))?;
-            ctl.emit("torrent.show", serde_json::to_value(torrent)?, || {
-                format!(
-                    "{} ({})\nFiles: {}\nPeers: {} connected, {} seen\nSequential: {}",
-                    torrent.name,
-                    torrent.info_hash,
-                    torrent.files.len(),
-                    torrent.live_peers,
-                    torrent.seen_peers,
-                    torrent.sequential_download
-                )
+                .filter(|t| state.is_empty() || state.iter().any(|each| each == t.state.label()))
+                .filter(|t| category.as_ref().is_none_or(|each| *each == t.category))
+                .filter(|t| tag.as_ref().is_none_or(|each| t.tags.contains(each)))
+                .filter(|t| {
+                    let matches = |name: &String| t.name.to_lowercase().contains(name);
+                    name.as_ref().is_none_or(matches)
+                })
+                .collect::<Vec<_>>();
+            ctl.emit("torrent.list", serde_json::to_value(&torrents)?, || {
+                if torrents.is_empty() {
+                    return "No torrents.".into();
+                }
+                let lines = torrents.iter().map(|torrent| human_torrent(torrent));
+                lines.collect::<Vec<_>>().join("\n")
+            })
+        }
+        TorrentCommands::Show { torrent, gid } => {
+            let torrent = torrent.or(gid).unwrap_or_default();
+            // AriaTUI's own torrents are few, and known by GID or name.
+            let own = |t: &&TorrentDownloadSnapshot| t.gid == torrent || t.name == torrent;
+            if let Some(torrent) = s.torrents.downloads.iter().find(own) {
+                return ctl.emit("torrent.show", serde_json::to_value(torrent)?, || {
+                    format!(
+                        "{} ({})\nFiles: {}\nPeers: {} connected, {} seen\nSequential: {}",
+                        torrent.name,
+                        torrent.info_hash,
+                        torrent.files.len(),
+                        torrent.live_peers,
+                        torrent.seen_peers,
+                        torrent.sequential_download
+                    )
+                });
+            }
+            let hash = hashes(s, &[torrent])?.remove(0);
+            let torrent = s.qbt_torrents.iter().find(|t| t.hash == hash);
+            let request = Request::TorrentDetails { hash };
+            let Some(Payload::TorrentDetails(details)) = ctl.send(request).await?.payload else {
+                bail!("the daemon did not describe the torrent");
+            };
+            let data = json!({ "torrent": torrent, "details": details });
+            ctl.emit("torrent.show", data, || {
+                let mut lines = torrent.map(human_torrent).into_iter().collect::<Vec<_>>();
+                lines.extend(details.files.iter().map(|file| {
+                    let priority = match file.priority {
+                        0 => "skip",
+                        6 => "high",
+                        7 => "first",
+                        _ => "normal",
+                    };
+                    format!(
+                        "{:>5}  {:<6} {:>4} {:>10}  {}",
+                        file.index,
+                        priority,
+                        units::format_percent(file.progress),
+                        units::format_bytes(file.bytes),
+                        file.path
+                    )
+                }));
+                for tracker in details.trackers.iter().filter(|t| !t.builtin) {
+                    lines.push(format!("tracker {} is {}", tracker.host, tracker.status));
+                }
+                lines.push(format!("{} peers connected", details.peers.len()));
+                lines.join("\n")
+            })
+        }
+        TorrentCommands::Inspect { source } => {
+            let request = Request::InspectTorrent {
+                url: source,
+                file: None,
+            };
+            let Some(Payload::TorrentMeta(meta)) = ctl.send(request).await?.payload else {
+                bail!("the daemon did not read the torrent");
+            };
+            ctl.emit("torrent.inspect", serde_json::to_value(&meta)?, || {
+                let mut lines = vec![format!(
+                    "{}\n{} in {} files{}",
+                    meta.name,
+                    units::format_bytes(meta.total_bytes),
+                    meta.files.len(),
+                    if meta.already_added {
+                        ", already added"
+                    } else {
+                        ""
+                    }
+                )];
+                lines.extend(meta.files.iter().enumerate().map(|(index, file)| {
+                    let bytes = units::format_bytes(file.bytes);
+                    format!("{index:>5}  {bytes:>10}  {}", file.path)
+                }));
+                lines.join("\n")
+            })
+        }
+        TorrentCommands::Start(on) => {
+            on_torrents(ctl, s, &on.torrents, TorrentAction::Start, "started").await
+        }
+        TorrentCommands::Stop(on) => {
+            on_torrents(ctl, s, &on.torrents, TorrentAction::Stop, "stopped").await
+        }
+        TorrentCommands::Remove {
+            torrents,
+            delete_files,
+            yes,
+        } => {
+            let everything = torrents.torrents == ["all"];
+            if (delete_files || everything) && !yes {
+                bail!(ApiError::invalid(
+                    "removing all torrents or deleting files needs --yes"
+                ));
+            }
+            let action = TorrentAction::Delete { delete_files };
+            on_torrents(ctl, s, &torrents.torrents, action, "removed").await
+        }
+        TorrentCommands::Files {
+            torrent,
+            skip,
+            normal,
+            high,
+            first,
+        } => {
+            let hashes = hashes(s, &[torrent])?;
+            let groups = [(0, skip), (1, normal), (6, high), (7, first)];
+            if groups.iter().all(|(_, files)| files.is_empty()) {
+                bail!(ApiError::invalid(
+                    "name some files, e.g. --skip 2,3 --first 0"
+                ));
+            }
+            for (priority, files) in groups {
+                if !files.is_empty() {
+                    let action = TorrentAction::FilePriority { files, priority };
+                    let hashes = hashes.clone();
+                    ctl.send(Request::Torrents { hashes, action }).await?;
+                }
+            }
+            ctl.emit("torrent.files", json!({ "applied": true }), || {
+                "Files updated.".into()
+            })
+        }
+        TorrentCommands::Limit { torrents, down, up } => {
+            let parse = |text: Option<String>| text.map(|text| Limit::parse(&text)).transpose();
+            let action = TorrentAction::Limits {
+                download: parse(down)?,
+                upload: parse(up)?,
+            };
+            on_torrents(ctl, s, &torrents.torrents, action, "limited").await
+        }
+        TorrentCommands::SeedLimit {
+            torrents,
+            ratio,
+            minutes,
+            idle_minutes,
+        } => {
+            let action = TorrentAction::ShareLimits {
+                ratio: seed_limit(&ratio)?,
+                seeding_minutes: seed_limit(&minutes)? as i64,
+                inactive_minutes: seed_limit(&idle_minutes)? as i64,
+            };
+            on_torrents(ctl, s, &torrents.torrents, action, "updated").await
+        }
+        TorrentCommands::Category { torrents, name } => {
+            let category = name.unwrap_or_default();
+            let known = s.qbittorrent.categories.iter().any(|c| c.name == category);
+            if !category.is_empty() && !known {
+                ctl.send(Request::TorrentLabels(LabelChange::SaveCategory {
+                    name: category.clone(),
+                    save_path: String::new(),
+                }))
+                .await?;
+            }
+            let action = TorrentAction::SetCategory { category };
+            on_torrents(ctl, s, &torrents.torrents, action, "updated").await
+        }
+        TorrentCommands::Tag {
+            torrents,
+            add,
+            remove,
+        } => {
+            if add.is_empty() == remove.is_empty() {
+                bail!(ApiError::invalid("use either --add or --remove"));
+            }
+            let action = if add.is_empty() {
+                TorrentAction::RemoveTags { tags: remove }
+            } else {
+                TorrentAction::AddTags { tags: add }
+            };
+            on_torrents(ctl, s, &torrents.torrents, action, "tagged").await
+        }
+        TorrentCommands::Move { torrents, to } => {
+            let action = TorrentAction::MoveTo { path: to };
+            on_torrents(ctl, s, &torrents.torrents, action, "moving").await
+        }
+        TorrentCommands::Rename { torrent, name } => {
+            let action = TorrentAction::Rename { name };
+            on_torrents(ctl, s, &[torrent], action, "renamed").await
+        }
+        TorrentCommands::Queue { torrents, to } => {
+            let action = TorrentAction::Queue { to };
+            on_torrents(ctl, s, &torrents.torrents, action, "moved in the queue").await
+        }
+        TorrentCommands::Sequential { torrents, off } => {
+            let action = TorrentAction::Sequential { enabled: !off };
+            let verb = flag(off, "set to download in order", "back to any order");
+            on_torrents(ctl, s, &torrents.torrents, action, verb).await
+        }
+        TorrentCommands::Force { torrents, off } => {
+            let action = TorrentAction::ForceStart { enabled: !off };
+            let verb = flag(off, "ignoring the queue", "following the queue");
+            on_torrents(ctl, s, &torrents.torrents, action, verb).await
+        }
+        TorrentCommands::Recheck(on) => {
+            let action = TorrentAction::Recheck;
+            on_torrents(ctl, s, &on.torrents, action, "being checked").await
+        }
+        TorrentCommands::Reannounce(on) => {
+            let action = TorrentAction::Reannounce;
+            on_torrents(ctl, s, &on.torrents, action, "announced again").await
+        }
+        TorrentCommands::Export { torrent, output } => {
+            let hash = hashes(s, &[torrent])?.remove(0);
+            let reply = ctl.send(Request::ExportTorrent { hash }).await?;
+            let Some(Payload::TorrentFile(exported)) = reply.payload else {
+                bail!("the daemon did not return the torrent");
+            };
+            let path = output.unwrap_or_else(|| exported.name.replace('/', "-").into());
+            std::fs::write(&path, BASE64.decode(exported.file)?)?;
+            ctl.emit("torrent.export", json!({ "path": path }), || {
+                format!("Saved {}", path.display())
             })
         }
         TorrentCommands::Streaming {
@@ -1017,6 +1432,182 @@ async fn torrent(ctl: &Ctl, command: TorrentCommands) -> Result<()> {
             ctl.settings(patch, "Torrent streaming updated.").await
         }
     }
+}
+
+async fn qbittorrent(ctl: &Ctl, command: QbtCommands) -> Result<()> {
+    let settings = |patch: QbtPatch| SettingsPatch {
+        qbittorrent: Some(patch),
+        ..Default::default()
+    };
+    match command {
+        QbtCommands::Status => {
+            let snapshot = ctl.snapshot().await?;
+            let qbt = &snapshot.qbittorrent;
+            ctl.emit("qbittorrent.status", serde_json::to_value(qbt)?, || {
+                human_qbt(&snapshot)
+            })
+        }
+        QbtCommands::Connect {
+            url,
+            username,
+            password_stdin,
+            api_key_stdin,
+        } => {
+            let mut secret = String::new();
+            if password_stdin || api_key_stdin {
+                std::io::stdin().read_line(&mut secret)?;
+                secret.truncate(secret.trim_end_matches(['\r', '\n']).len());
+            }
+            let mut login = QbtLogin {
+                url,
+                ..Default::default()
+            };
+            if api_key_stdin {
+                login.api_key = secret;
+            } else if password_stdin {
+                login.username = username;
+                login.password = secret;
+            }
+            ctl.apply(
+                Request::ConnectQbittorrent(login),
+                "Connected to qBittorrent.",
+            )
+            .await
+        }
+        QbtCommands::Forget => {
+            ctl.apply(Request::ForgetQbittorrent, "Address and login forgotten.")
+                .await
+        }
+        QbtCommands::Use { state } => {
+            let patch = settings(QbtPatch {
+                enabled: Some(state.on()),
+                ..Default::default()
+            });
+            ctl.settings(patch, "Updated.").await
+        }
+        QbtCommands::NewTorrents { to } => {
+            let patch = settings(QbtPatch {
+                torrents_to: Some(to),
+                ..Default::default()
+            });
+            ctl.settings(patch, "Updated.").await
+        }
+        QbtCommands::ShareSpeed { state } => {
+            let patch = settings(QbtPatch {
+                sync_speed: Some(state.on()),
+                ..Default::default()
+            });
+            ctl.settings(patch, "Updated.").await
+        }
+        QbtCommands::AlternativeLimits { state } => {
+            let enabled = state.on();
+            ctl.apply(Request::AlternativeLimits { enabled }, "Updated.")
+                .await
+        }
+        QbtCommands::Settings { search } => {
+            let mut groups = preferences(ctl).await?;
+            if let Some(search) = search.map(|search| search.to_lowercase()) {
+                for group in &mut groups {
+                    group.fields.retain(|field| {
+                        field.key.contains(&search) || field.label.to_lowercase().contains(&search)
+                    });
+                }
+                groups.retain(|group| !group.fields.is_empty());
+            }
+            ctl.emit(
+                "qbittorrent.settings",
+                serde_json::to_value(&groups)?,
+                || {
+                    let mut lines = Vec::new();
+                    for group in &groups {
+                        lines.push(group.title.clone());
+                        lines.extend(group.fields.iter().map(|field| {
+                            let value = preference_text(field);
+                            format!("  {:<34} {:<22} {}", field.key, value, field.label)
+                        }));
+                    }
+                    lines.join("\n")
+                },
+            )
+        }
+        QbtCommands::Set { key, value } => {
+            let groups = preferences(ctl).await?;
+            let field = groups
+                .iter()
+                .flat_map(|group| &group.fields)
+                .find(|field| field.key == key)
+                .ok_or_else(|| {
+                    ApiError::invalid(format!(
+                        "no setting is called '{key}'; see `ariatui qbittorrent settings`"
+                    ))
+                })?;
+            let value = parse_preference(field, value.trim()).map_err(ApiError::invalid)?;
+            let values = serde_json::Map::from_iter([(key, value)]);
+            ctl.apply(Request::SetTorrentPreferences { values }, "Updated.")
+                .await
+        }
+    }
+}
+
+async fn preferences(ctl: &Ctl) -> Result<Vec<PreferenceGroup>> {
+    match ctl.send(Request::TorrentPreferences).await?.payload {
+        Some(Payload::TorrentPreferences(groups)) => Ok(groups),
+        _ => bail!("the daemon did not return qBittorrent's settings"),
+    }
+}
+
+fn human_qbt(snapshot: &Snapshot) -> String {
+    let qbt = &snapshot.qbittorrent;
+    let mut lines = vec![match qbt.link {
+        QbtLink::Off => "qBittorrent is turned off".to_string(),
+        QbtLink::Searching => "No qBittorrent found on this machine".into(),
+        QbtLink::NeedsLogin => format!("qBittorrent at {} needs a login", qbt.url),
+        QbtLink::Offline => "qBittorrent isn't answering".into(),
+        QbtLink::Connected => format!("qBittorrent {} at {}", qbt.version, qbt.url),
+    }];
+    lines.extend(qbt.error.clone());
+    if qbt.link != QbtLink::Connected {
+        return lines.join("\n");
+    }
+    let network = &qbt.network;
+    let mut via = format!(
+        "Network:   {}, port {}",
+        network.status, network.listen_port
+    );
+    if !network.interface.is_empty() {
+        let kind = if network.vpn { "VPN " } else { "" };
+        via.push_str(&format!(", through {kind}{}", network.interface));
+    }
+    if !network.external_ip.is_empty() {
+        via.push_str(&format!(" ({})", network.external_ip));
+    }
+    lines.push(via);
+    lines.push(format!(
+        "Speed:     ↓ {}, ↑ {}",
+        units::format_bytes_per_sec(qbt.stats.download_speed_bps),
+        units::format_bytes_per_sec(qbt.stats.upload_speed_bps)
+    ));
+    lines.push(format!(
+        "Limit:     {} down ({}), {} up",
+        limit_text(qbt.speed.limit_bps),
+        if qbt.local && qbt.speed.sync {
+            "shared with AriaTUI"
+        } else {
+            "its own"
+        },
+        limit_text(qbt.stats.upload_limit_bps)
+    ));
+    let to = if qbt.takes_torrents {
+        "qBittorrent"
+    } else {
+        "the built-in engine"
+    };
+    lines.push(format!("New ones:  go to {to}"));
+    lines.push(format!("Torrents:  {}", snapshot.qbt_torrents.len()));
+    if let Some(free) = qbt.stats.free_space {
+        lines.push(format!("Free:      {}", units::format_bytes(free)));
+    }
+    lines.join("\n")
 }
 
 /// Print a pairing QR code, first making the changes it needs if asked to.
@@ -1254,11 +1845,14 @@ async fn webhook(ctl: &Ctl, command: WebhookCommands) -> Result<()> {
 /* Helpers                                                                  */
 /* ------------------------------------------------------------------------ */
 
-fn select<'a>(snapshot: &'a Snapshot, selector: &Selector) -> Result<&'a DownloadItem> {
+fn select(snapshot: &Snapshot, selector: &Selector) -> Result<DownloadItem> {
+    let torrents = snapshot.qbt_torrents.iter().map(Torrent::as_download);
     let matches = snapshot
         .current_downloads
         .iter()
         .chain(&snapshot.history_downloads)
+        .cloned()
+        .chain(torrents)
         .filter(|item| {
             selector.gid.as_ref().is_some_and(|gid| &item.gid == gid)
                 || selector
@@ -1268,7 +1862,7 @@ fn select<'a>(snapshot: &'a Snapshot, selector: &Selector) -> Result<&'a Downloa
         })
         .collect::<Vec<_>>();
     match matches.as_slice() {
-        [item] => Ok(item),
+        [item] => Ok(item.clone()),
         [] => bail!(ApiError::not_found("no download matches")),
         items => bail!(ApiError::invalid(format!(
             "{} downloads match; use --gid: {}",
@@ -1280,6 +1874,15 @@ fn select<'a>(snapshot: &'a Snapshot, selector: &Selector) -> Result<&'a Downloa
                 .join(", ")
         ))),
     }
+}
+
+/// Everything still to be downloaded, whichever engine does it.
+fn unfinished(snapshot: &Snapshot) -> Vec<DownloadItem> {
+    let torrents = snapshot.qbt_torrents.iter();
+    let torrents = torrents.filter(|torrent| !torrent.is_complete());
+    let mut items = snapshot.current_downloads.clone();
+    items.extend(torrents.map(Torrent::as_download));
+    items
 }
 
 fn filter(items: &[DownloadItem], args: &ListArgs) -> Vec<DownloadItem> {
@@ -1441,10 +2044,11 @@ fn capabilities() -> Value {
             "4": "not_found", "6": "forbidden", "8": "internal",
         },
         "download_add": {
-            "schemes": ["http", "https", "ftp", "sftp", "magnet"],
+            "schemes": ["http", "https", "ftp", "sftp", "magnet", "path to a .torrent file"],
             "options": ["dir", "output-name", "batch", "header", "referer", "user-agent",
                         "checksum", "connections", "split", "max-download-limit", "paused",
                         "aria2-option", "idempotency-key", "dry-run"],
+            "torrent_options": ["category", "tags", "sequential", "files", "to"],
         },
         "raw_api": "ariatui api '<request json>' and ariatui batch accept the daemon's Request \
                     JSON: {\"method\": \"...\", \"params\": {...}}",
@@ -1483,6 +2087,11 @@ mod tests {
             paused: false,
             dry_run: false,
             idempotency_key: None,
+            category: None,
+            tags: Vec::new(),
+            sequential: false,
+            files: Vec::new(),
+            to: None,
         };
         let options = aria2_options(&args).unwrap();
         assert_eq!(options["max-connection-per-server"], "4");

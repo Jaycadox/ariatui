@@ -47,8 +47,9 @@ struct SettingsView: View {
                     row("Folders", "folder", ruleCount)
                 }
                 NavigationLink { TorrentsView(torrents: config.torrents) } label: {
-                    row("Torrents", "point.3.connected.trianglepath.dotted", config.torrents.mode == .off ? "" : "Streaming")
+                    row("Built-in torrents", "point.3.connected.trianglepath.dotted", config.torrents.mode == .off ? "" : "Streaming")
                 }
+                NavigationLink { QbtSettingsView() } label: { row("qBittorrent", "shippingbox", qbtText) }
                 NavigationLink { WebhookView(webhook: config.webhook) } label: {
                     row("Discord alerts", "bell", config.webhook.url.isEmpty ? "Off" : "On")
                 }
@@ -63,6 +64,16 @@ struct SettingsView: View {
     private var ruleCount: String {
         let count = config.routing.rules.count
         return count == 0 ? "" : count == 1 ? "1 rule" : "\(count) rules"
+    }
+
+    private var qbtText: String {
+        switch config.qbt.link {
+        case .connected: return "Connected"
+        case .needsLogin: return "Needs a login"
+        case .offline: return "Not answering"
+        case .off: return "Off"
+        case .searching: return "Not found"
+        }
     }
 
     private var isHealthy: Bool { config.engine.lifecycle == "ready" && config.warnings.isEmpty }
@@ -244,7 +255,7 @@ struct TorrentsView: View {
                 }
             }
         }
-        .navigationTitle("Torrents")
+        .navigationTitle("Built-in torrents")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             SaveButton(isDirty: isDirty && isValid) {

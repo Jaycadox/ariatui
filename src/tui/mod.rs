@@ -13,6 +13,8 @@ mod input;
 mod keys;
 mod modal;
 mod plan;
+mod servers;
+mod torrents;
 mod view;
 mod widgets;
 
@@ -36,11 +38,17 @@ use tokio::{
     time::{MissedTickBehavior, interval, timeout},
 };
 
-use self::app::{App, Outgoing, ReplyTo};
+pub use self::torrents::{parse_preference, preference_text};
+use self::{
+    app::{App, Outgoing, ReplyTo},
+    servers::ServerJob,
+};
 use crate::{
-    api::{ApiError, Snapshot},
+    api::{ApiError, Machine, Payload, Request, Snapshot},
     client::{DaemonClient, Reply},
     daemon::AppContext,
+    paths::AppPaths,
+    servers::{Server, ServerBook, identify},
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -48,19 +56,38 @@ const TICK: Duration = Duration::from_millis(250);
 
 type Subscription = (Snapshot, mpsc::Receiver<Snapshot>);
 
-pub async fn run(app: Arc<AppContext>) -> Result<()> {
+/// Open the TUI on this machine's daemon, or on another server.
+pub async fn run(app: Arc<AppContext>, server: Option<Server>) -> Result<()> {
     let mut terminal = TerminalGuard::enter()?;
-    let client = DaemonClient::new(&app.paths.socket_path, REQUEST_TIMEOUT);
-    let state = App::new(app.config.ui.show_details_by_default, Instant::now());
-    event_loop(&mut terminal.terminal, client, state).await
+    let now = Instant::now();
+    let mut state = App::new(app.config.ui.show_details_by_default, now)
+        .with_servers(ServerBook::load(&app.paths.servers_file));
+    state.switched(server, now);
+    event_loop(&mut terminal.terminal, &app.paths, state).await
+}
+
+/// What came of looking for servers.
+enum ServerNews {
+    Found(Vec<Machine>),
+    Identified(Result<Server, ApiError>),
 }
 
 async fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
-    client: DaemonClient,
+    paths: &AppPaths,
     mut app: App,
 ) -> Result<()> {
-    let (replies_tx, mut replies) = mpsc::unbounded_channel::<(ReplyTo, Result<Reply, ApiError>)>();
+    let local = DaemonClient::new(&paths.socket_path, REQUEST_TIMEOUT);
+    let client_for = |server: Option<Server>| match server {
+        Some(server) => DaemonClient::remote(server, REQUEST_TIMEOUT),
+        None => local.clone(),
+    };
+    let mut client = client_for(app.server().cloned());
+    // Answers from a server that is no longer on screen are dropped.
+    let mut generation = 0u64;
+    let (replies_tx, mut replies) =
+        mpsc::unbounded_channel::<(u64, ReplyTo, Result<Reply, ApiError>)>();
+    let (news_tx, mut news) = mpsc::unbounded_channel::<ServerNews>();
     let mut events = EventStream::new();
     let mut connecting: Option<JoinHandle<Result<Subscription, ApiError>>> = None;
     let mut snapshots: Option<mpsc::Receiver<Snapshot>> = None;
@@ -68,11 +95,49 @@ async fn event_loop(
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     while !app.quitting() {
+        for job in app.take_server_jobs() {
+            let news_tx = news_tx.clone();
+            match job {
+                ServerJob::Find => {
+                    let local = local.clone();
+                    tokio::spawn(async move {
+                        let found = match local.request(Request::FindMachines).await {
+                            Ok(Reply {
+                                payload: Some(Payload::Machines(machines)),
+                                ..
+                            }) => machines,
+                            _ => Vec::new(),
+                        };
+                        let _ = news_tx.send(ServerNews::Found(found));
+                    });
+                }
+                ServerJob::Add { address, name } => {
+                    tokio::spawn(async move {
+                        let result = identify(&address, &name).await;
+                        let _ = news_tx.send(ServerNews::Identified(result));
+                    });
+                }
+                ServerJob::Save(book) => {
+                    if let Err(error) = book.save(&paths.servers_file) {
+                        app.error(format!("could not save the servers: {error:#}"));
+                    }
+                }
+                ServerJob::Open(server) => {
+                    generation += 1;
+                    client = client_for(server.clone());
+                    snapshots = None;
+                    if let Some(attempt) = connecting.take() {
+                        attempt.abort();
+                    }
+                    app.switched(server, Instant::now());
+                }
+            }
+        }
         for Outgoing { request, reply } in app.take_outgoing() {
             let (client, replies_tx) = (client.clone(), replies_tx.clone());
             tokio::spawn(async move {
                 let result = client.request(request).await;
-                let _ = replies_tx.send((reply, result));
+                let _ = replies_tx.send((generation, reply, result));
             });
         }
         terminal.draw(|frame| view::draw(frame, &app))?;
@@ -83,7 +148,13 @@ async fn event_loop(
                 Some(Err(error)) => return Err(error.into()),
                 None => return Ok(()),
             },
-            Some((to, result)) = replies.recv() => app.on_reply(to, result),
+            Some((sent, to, result)) = replies.recv() => if sent == generation {
+                app.on_reply(to, result);
+            },
+            Some(news) = news.recv() => match news {
+                ServerNews::Found(machines) => app.on_servers_found(machines),
+                ServerNews::Identified(result) => app.on_server_identified(result),
+            },
             attempt = finished(&mut connecting) => match attempt {
                 Ok((snapshot, receiver)) => {
                     snapshots = Some(receiver);

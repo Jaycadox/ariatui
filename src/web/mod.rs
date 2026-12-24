@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-use axum::{Router, middleware};
+use axum::{Router, extract::DefaultBodyLimit, middleware};
 use color_eyre::eyre::{Result, bail};
 use tokio::{net::TcpListener, sync::oneshot, sync::watch, task::JoinHandle};
 use tracing::{info, warn};
@@ -214,6 +214,11 @@ async fn start(listen: Listen, gate: &access::Gate, state: &WebState) -> std::io
 fn router(gate: access::Gate, state: WebState) -> Router {
     app::routes()
         .merge(qbt::routes())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            qbt::pass_through,
+        ))
+        .layer(DefaultBodyLimit::max(qbt::MAX_UPLOAD))
         .with_state(state)
         .layer(middleware::from_fn_with_state(gate, access::guard))
 }

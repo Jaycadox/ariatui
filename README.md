@@ -4,7 +4,10 @@ Warning: this entire project is vibe coded. Use at your own risk.
 
 AriaTUI is a download manager for Linux: a background daemon that drives `aria2c` and a built-in torrent engine, with a terminal UI, a browser UI, an iPhone app, a Firefox extension, and a scriptable CLI on top.
 
-- HTTP(S), FTP, and SFTP through a supervised `aria2c`; torrents and magnets through `librqbit`, with an in-order mode for streaming media
+- HTTP(S), FTP, and SFTP through a supervised `aria2c`
+- torrents and magnets through your qBittorrent, found and managed from every UI, or through a built-in engine when there is none
+- one speed limit and schedule shared between AriaTUI and qBittorrent
+- a TUI and CLI that can manage your other servers too
 - numbered download batches that run one at a time
 - manual or scheduled speed limits, with one plan for every day or one per weekday
 - schedules copied between your machines, or kept in sync
@@ -74,11 +77,12 @@ Press `?` in the TUI for this list.
 
 | Where | Keys |
 |---|---|
-| Everywhere | `q`/`Ctrl-C` quit · `Tab`/`Shift-Tab`, `h`/`l`, `←`/`→` switch tab · `1`–`7` jump to a tab · `j`/`k`, `↑`/`↓` move · `g`/`G` first/last · `PgUp`/`PgDn` page · paste a link to add it |
+| Everywhere | `q`/`Ctrl-C` quit · `Tab`/`Shift-Tab`, `h`/`l`, `←`/`→` switch tab · `1`–`7` jump to a tab · `j`/`k`, `↑`/`↓` move · `g`/`G` first/last · `M` switch server · `PgUp`/`PgDn` page · paste a link to add it |
 | Current | `a` add link · `p`/`r` pause/resume · `Space` toggle pause · `c` cancel (uses your saved keep/delete choice) · `C` cancel and choose · `P`/`R` pause/resume all · `J`/`K` reorder · `b` set batch · `[`/`]` batch −/+ · `H` hold batch · `S` start batch · `Q` download slots · `/` search · `f` filter · `s` sort · `Enter` details |
 | History | `a` add link · `x` forget selected · `X` clear history · `/` search · `f` filter · `s` sort · `Enter` details |
 | Scheduler | `m`/`Space` manual/scheduled · `y` sync with a machine · `Enter`/`e` edit the selected row · `r` new range · `d`/`u` make unlimited |
-| Torrents | `m`/`Space` cycle streaming mode · `Enter`/`e` edit sizes · `a` add link |
+| Torrents, with qBittorrent | `a` add · `Space` start/stop · `F` files · `x` remove · `d` next detail · `t` category and tags · `L` limits · `/` search · `f` filter · `s` sort · `S` qBittorrent settings · `J`/`K` queue · `m` move files · `n` rename · `o` in order · `!` ignore the queue · `r` more peers · `v` check files · `T` alternative limits · `Y` share the speed limit · `C` connection |
+| Torrents, built in | `m`/`Space` cycle streaming mode · `Enter`/`e` edit sizes · `a` add link · `C` connect qBittorrent |
 | Routing | `a` add rule · `Enter`/`e` edit (including the default folder) · `d` delete · `J`/`K` reorder · `t` test a file name |
 | Webhooks | `Enter`/`e` edit · `t` send a test |
 | Web UI | `m`/`Space` enable/disable · `p` pair a phone · `Enter`/`e` edit listener · `t` toggle tailnet access · `a` add trusted network · `A` add allowed host · `d` remove selected |
@@ -108,6 +112,43 @@ The daemons do the syncing, so nothing else has to stay open. A follower asks fo
 
 Both machines need this version and their web UI on, and must let each other in. Machines outside your tailnet can be given by address.
 
+## qBittorrent
+
+When qBittorrent runs on the same machine, AriaTUI finds it and uses it for torrents. Nothing needs configuring if it lets this machine in without a login ("Bypass authentication for clients on localhost"). Otherwise every UI asks for the login once, or use:
+
+```bash
+ariatui qbittorrent status
+ariatui qbittorrent connect --password-stdin          # name defaults to admin
+ariatui qbittorrent connect --url nas:8080 --password-stdin
+```
+
+A name and password or an API key (qBittorrent 5.2 and later) both work. They are kept in `~/.local/state/ariatui/qbittorrent.json`, which only you can read, and never leave the daemon.
+
+Once it is connected:
+
+- **New magnets and `.torrent` files go to qBittorrent.** Links to `.torrent` files are read first, so you can choose files before adding. Folder rules don't apply: qBittorrent saves to its own default folder, the category's, or the one you type, and its user needs access to that.
+- **If qBittorrent stops answering, new torrents are refused.** They never fall back to the built-in engine, because that one doesn't use qBittorrent's VPN. `ariatui qbittorrent new-torrents built-in` chooses the built-in engine on purpose.
+- **The download limit is shared** when both run on this machine. AriaTUI's manual limit or schedule becomes the limit for the two together. While both download they split it, and whatever one can't use goes to the other. qBittorrent's own download limit stays its ceiling and comes back when AriaTUI has no limit, stops, or `ariatui qbittorrent share-speed off` is set. Its alternative limits are covered too. Upload limits are never touched.
+- **VPNs are respected.** The UIs show the interface qBittorrent is bound to, whether that is up, the exit address, the port, and whether peers can connect. While it is bound to a tunnel, its port and interface can't be changed from AriaTUI, so tools that keep a forwarded port in step (such as NAT-PMP scripts) keep working.
+
+qBittorrent's settings are available from every UI and with `ariatui qbittorrent settings`, except those that run programs or concern its own web UI.
+
+Discord alerts cover torrents that were added through AriaTUI.
+
+## Other servers
+
+The TUI manages this machine by default. Press `M` to switch to another AriaTUI: servers on your tailnet are listed by themselves, and `a` adds one by address or pairing link. The CLI does the same with `--server`:
+
+```bash
+ariatui server add nas                 # by host name, address, or pairing link
+ariatui server list
+ariatui --server nas                   # open the TUI on it
+ariatui --server nas download list
+export ARIATUI_SERVER=nas              # for everything that follows
+```
+
+This uses the other machine's web UI, so that has to be on and let this machine in. The list is in `~/.local/state/ariatui/servers.json`.
+
 ## Web UI
 
 The web UI is off by default. Turn it on from the TUI's Web UI tab, the browser's Access page, or `ariatui web enable`. It listens on `0.0.0.0:39123` by default.
@@ -128,7 +169,7 @@ The UI is a Preact + htm single-page app with no build step: the files in `src/w
 
 ### qBittorrent API
 
-Sonarr, Radarr, and similar tools can add AriaTUI as a qBittorrent download client pointing at the web UI's address and port; any username and password work. They are subject to the same access rules, so run them on this machine, on your tailnet, or in a trusted network.
+Sonarr, Radarr, and similar tools can add AriaTUI as a qBittorrent download client pointing at the web UI's address and port; any username and password work. They are subject to the same access rules, so run them on this machine, on your tailnet, or in a trusted network. When AriaTUI sends torrents to a real qBittorrent, these tools see and use that one through AriaTUI; its settings stay out of their reach.
 
 ## iPhone app
 
@@ -168,6 +209,8 @@ Install the generated `.xpi`, then right-click any link, image, or video and cho
 ~/.local/state/ariatui/history.json  finished downloads
 ~/.local/state/ariatui/queue-state.json  batch numbers and holds
 ~/.local/state/ariatui/retry-state.json  pending retries
+~/.local/state/ariatui/qbittorrent.json  qBittorrent's address and login (private to you)
+~/.local/state/ariatui/servers.json  other servers you manage from here
 $XDG_RUNTIME_DIR/ariatui/            the daemon socket and lock (private to you)
 ```
 

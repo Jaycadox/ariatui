@@ -7,7 +7,7 @@ import htm from "htm";
 export const html = htm.bind(h);
 
 /* ---------------- tiny observable store ---------------- */
-function createStore(initial) {
+export function createStore(initial) {
   let value = initial;
   const listeners = new Set();
   return {
@@ -42,16 +42,24 @@ export const appState = createStore(null);
 export const connection = createStore({ status: "connecting" });
 /** Rolling throughput samples for sparklines. */
 export const samples = createStore({ global: [], items: {} });
+/** Everything moving right now: AriaTUI's own downloads and qBittorrent. */
+export const totalDown = (state) => state.global.download_speed_bps + state.qbittorrent.stats.download_speed_bps;
+export const totalUp = (state) => state.global.upload_speed_bps + state.qbittorrent.stats.upload_speed_bps;
 
 const GLOBAL_SAMPLES = 90;
 const ITEM_SAMPLES = 60;
 
 function recordSamples(state) {
   samples.set((previous) => {
-    const global = [...previous.global, { down: state.global.download_speed_bps, up: state.global.upload_speed_bps }].slice(-GLOBAL_SAMPLES);
+    const global = [...previous.global, { down: totalDown(state), up: totalUp(state) }].slice(-GLOBAL_SAMPLES);
     const items = {};
     for (const item of state.current_downloads) {
       items[item.gid] = [...(previous.items[item.gid] || []), item.download_speed_bps].slice(-ITEM_SAMPLES);
+    }
+    for (const torrent of state.qbt_torrents) {
+      const known = previous.items[torrent.hash];
+      const speed = torrent.download_speed_bps || torrent.upload_speed_bps;
+      if (known || speed) items[torrent.hash] = [...(known || []), speed].slice(-ITEM_SAMPLES);
     }
     return { global, items };
   });
@@ -64,16 +72,18 @@ function applyState(state) {
   recordSamples(state);
 }
 
-const LISTS = ["current_downloads", "history_downloads"];
+const LISTS = { current_downloads: "gid", history_downloads: "gid", qbt_torrents: "hash" };
 
 /** The state after one `delta` event (see src/web/stream.rs). */
 function mergeDelta(state, delta) {
   const next = { ...state, ...delta };
-  for (const list of LISTS) {
+  for (const [list, key] of Object.entries(LISTS)) {
     const change = delta[`${list}_delta`];
     if (!change) continue;
-    const items = new Map([...state[list], ...change.changed].map((item) => [item.gid, item]));
-    next[list] = (change.order || state[list].map((item) => item.gid)).map((gid) => items.get(gid));
+    const items = new Map(state[list].map((item) => [item[key], item]));
+    // Torrents only bring the fields that changed.
+    for (const item of change.changed) items.set(item[key], list === "qbt_torrents" ? { ...items.get(item[key]), ...item } : item);
+    next[list] = (change.order || state[list].map((item) => item[key])).map((id) => items.get(id));
     delete next[`${list}_delta`];
   }
   return next;
@@ -458,6 +468,11 @@ const ICONS = {
   ok: "M22 11.1V12a10 10 0 1 1-5.9-9.1M22 4 12 14l-3-3",
   send: "M14.5 21.7a.5.5 0 0 0 .9 0L22 2.7a.5.5 0 0 0-.6-.6L2.3 8.6a.5.5 0 0 0 0 .9l7.9 3.2a2 2 0 0 1 1.1 1.1zM21.9 2.1 11 13",
   layers: "m12.8 2.2 8.6 3.9a1 1 0 0 1 0 1.8l-8.6 3.9a2 2 0 0 1-1.6 0L2.6 7.9a1 1 0 0 1 0-1.8l8.6-3.9a2 2 0 0 1 1.6 0zM2 12l9.2 4.2a2 2 0 0 0 1.6 0L22 12M2 17l9.2 4.2a2 2 0 0 0 1.6 0L22 17",
+  film: "M4 3h16a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zM7 3v18M17 3v18M3 8h4M3 12h18M3 16h4M17 8h4M17 16h4",
+  music: "M9 18V5l12-2v13M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0zM21 16a3 3 0 1 1-6 0 3 3 0 0 1 6 0z",
+  tag: "M12.6 2.6A2 2 0 0 0 11.2 2H4a2 2 0 0 0-2 2v7.2a2 2 0 0 0 .6 1.4l8.7 8.7a2.4 2.4 0 0 0 3.4 0l6.6-6.6a2.4 2.4 0 0 0 0-3.4zM7.5 7.5h.01",
+  settings: "M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6",
+  disk: "M22 12H2M5.5 5.1 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.5-6.9A2 2 0 0 0 16.8 4H7.2a2 2 0 0 0-1.7 1.1zM6 16h.01M10 16h.01",
   pipette: "m2 22 1-1h3l9-9M3 21v-3l9-9m3-3 3.4-3.4a2.1 2.1 0 1 1 3 3L18 9l.4.4a2.1 2.1 0 1 1-3 3l-3.8-3.8a2.1 2.1 0 1 1 3-3l.4.4z",
   brush: "m9.1 11.1 7.7-7.7a2.1 2.1 0 1 1 3 3l-7.7 7.7M5.6 13.6c-1.7 0-3 1.3-3 3 0 1.3-2.4 1.5-2 2 1.1 1.5 3 2 4.5 2 2.2 0 4-1.8 4-4 0-1.7-1.3-3-3-3",
   wifioff: "M12 20h.01M8.5 16.4a5 5 0 0 1 7 0M2 8.8a15 15 0 0 1 4.2-2.8M19 12.9a10 10 0 0 0-2.4-1.7M2 2l20 20",

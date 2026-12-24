@@ -4,6 +4,7 @@ mod downloads;
 mod modal;
 mod scheduler;
 mod settings;
+mod torrents;
 
 use std::time::Instant;
 
@@ -20,7 +21,7 @@ use super::{
     app::App,
     connection::Status,
     keys::Tab,
-    widgets::{ACCENT, BOLD, DIM, ERROR, OK, WARN, key_hints},
+    widgets::{ACCENT, BOLD, DIM, ERROR, HEADER, OK, WARN, key_hints},
 };
 use crate::{
     api::{Aria2Lifecycle, QueueSnapshot},
@@ -49,6 +50,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         Tab::Current => downloads::current(frame, body, app),
         Tab::History => downloads::history(frame, body, app),
         Tab::Scheduler => scheduler::draw(frame, body, app),
+        Tab::Torrents if app.uses_qbt() => torrents::draw(frame, body, app),
         Tab::Torrents => settings::torrents(frame, body, app),
         Tab::Routing => settings::routing(frame, body, app),
         Tab::Webhooks => settings::webhooks(frame, body, app),
@@ -107,15 +109,30 @@ fn status_line(app: &App) -> Line<'static> {
             scheduler.next_change_at_local
         ));
     }
+    let remote = app.server().is_some();
+    let place = match app.server() {
+        Some(server) => server.name.clone(),
+        None if s.web_ui.host_name.is_empty() => "this machine".into(),
+        None => s.web_ui.host_name.clone(),
+    };
     let mut spans = vec![
         Span::styled(" ● ", dot),
+        Span::styled(place, if remote { HEADER } else { BOLD }),
+        Span::styled(if remote { " (remote) " } else { " " }, DIM),
         Span::styled(label, dot),
         Span::styled("  aria2 ", DIM),
         Span::styled(aria2, aria2_style),
         Span::styled("  ↓ ", DIM),
-        Span::styled(format_bytes_per_sec(s.global.download_speed_bps), BOLD),
+        Span::styled(
+            format_bytes_per_sec(
+                s.global.download_speed_bps + s.qbittorrent.stats.download_speed_bps,
+            ),
+            BOLD,
+        ),
         Span::styled("  ↑ ", DIM),
-        Span::raw(format_bytes_per_sec(s.global.upload_speed_bps)),
+        Span::raw(format_bytes_per_sec(
+            s.global.upload_speed_bps + s.qbittorrent.stats.upload_speed_bps,
+        )),
         Span::styled("  │ ", DIM),
         Span::raw(limit),
         Span::styled("  │ ", DIM),
@@ -123,7 +140,7 @@ fn status_line(app: &App) -> Line<'static> {
     ];
     // Without a live daemon these are the last known values.
     if app.conn.status() != &Status::Live {
-        for span in &mut spans[2..] {
+        for span in &mut spans[4..] {
             span.style = DIM;
         }
     }
@@ -149,9 +166,13 @@ fn banner(app: &App) -> Option<Paragraph<'static>> {
     let now = Instant::now();
     let text = match app.conn.status() {
         Status::Live => return None,
-        Status::Connecting => " Connecting to the daemon…".to_string(),
+        Status::Connecting => match app.server() {
+            Some(server) => format!(" Connecting to {}…", server.name),
+            None => " Connecting to the daemon…".to_string(),
+        },
         Status::Disconnected { since, error } => {
             let down = now.duration_since(*since).as_secs();
+            let what = app.server().map_or("Daemon", |server| server.name.as_str());
             let retry = match app.conn.next_attempt() {
                 Some(at) if at > now => format!("retrying in {}s", (at - now).as_secs() + 1),
                 _ => "retrying…".into(),
@@ -161,7 +182,7 @@ fn banner(app: &App) -> Option<Paragraph<'static>> {
             } else {
                 ""
             };
-            format!(" Daemon unreachable for {down}s, {retry}.{stale} {error}")
+            format!(" {what} unreachable for {down}s, {retry}.{stale} {error}")
         }
     };
     let style = match app.conn.status() {
@@ -186,10 +207,10 @@ fn hint_line(app: &App) -> Line<'static> {
     let keys: &[(&str, &str)] = if app.editing_routing_test {
         &[("enter/esc", "done editing")]
     } else {
-        app.tab.keys()
+        app.keys()
     };
     let mut spans = vec![Span::raw(" ")];
-    spans.extend(key_hints(&[("?", "help"), ("q", "quit")]));
+    spans.extend(key_hints(&[("?", "help"), ("q", "quit"), ("M", "servers")]));
     spans.extend(key_hints(keys));
     Line::from(spans).style(DIM.remove_modifier(Modifier::all()))
 }

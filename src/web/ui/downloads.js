@@ -9,6 +9,7 @@ import {
   Button, Badge, Card, Dialog, Popover, MenuItem, Progress, Sparkline, Segmented, Stepper, Empty, StatusLine,
   Spinner, Kbd, SearchBox, SortSelect, Highlight,
 } from "./components.js";
+import { openAdd } from "./add.js";
 
 const FILTERS = [
   { value: "all", label: "All", test: () => true },
@@ -37,7 +38,6 @@ export function DownloadsPage() {
   const [filter, setFilter] = useLocal("dl.filter", "all");
   const [sort, setSort] = useLocal("dl.sort", "queue");
   const [selected, setSelected] = useState(null);
-  const [adding, setAdding] = useState(false);
   const [cancelling, setCancelling] = useState(null);
   const [pending, setPending] = useState({});
   const [busy, run] = useAction();
@@ -53,7 +53,7 @@ export function DownloadsPage() {
   }, [items, filter, needle, sort, state.eta]);
   const selectedItem = items.find((item) => item.gid === selected);
 
-  useHotkey("n", () => setAdding(true), []);
+  useHotkey("n", () => openAdd(), []);
   useHotkey("Escape", () => setSelected(null), []);
   useHotkey("j", () => step(1), [visible, selected]);
   useHotkey("k", () => step(-1), [visible, selected]);
@@ -105,7 +105,7 @@ export function DownloadsPage() {
       </span>
       <${Button} size="sm" variant="ghost" icon="pause" loading=${busy === "pause_all"} onClick=${() => run("pause_all", () => request("pause_all"))}>Pause all</${Button}>
       <${Button} size="sm" variant="ghost" icon="play" loading=${busy === "resume_all"} onClick=${() => run("resume_all", () => request("resume_all"))}>Resume all</${Button}>
-      <${Button} size="sm" variant="primary" icon="plus" onClick=${() => setAdding(true)}>Add <${Kbd}>N</${Kbd}></${Button}>
+      <${Button} size="sm" variant="primary" icon="plus" onClick=${() => openAdd()}>Add <${Kbd}>N</${Kbd}></${Button}>
     </div>
     <${Batches} />
     <div class=${`dl-layout ${selectedItem ? "with-detail" : ""}`}>
@@ -123,14 +123,13 @@ export function DownloadsPage() {
               ${items.length
                 ? html`<${Button} size="sm" variant="outline" onClick=${() => { setSearch(""); setFilter("all"); }}>Clear filters</${Button}>`
                 : html`<div class="col" style="align-items:center">Paste a link or magnet to start.
-                    <${Button} size="sm" variant="primary" icon="plus" onClick=${() => setAdding(true)}>Add download</${Button}></div>`}
+                    <${Button} size="sm" variant="primary" icon="plus" onClick=${() => openAdd()}>Add download</${Button}></div>`}
             </${Empty}>`
           : html`<${DownloadRows} items=${visible} reorderable=${sort === "queue" && !needle} selected=${selected} pending=${pending}
               needle=${needle} onSelect=${(gid) => setSelected(gid === selected ? null : gid)} onToggle=${togglePause} onCancel=${cancel} />`}
       </${Card}>
       ${selectedItem && html`<${Details} item=${selectedItem} onClose=${() => setSelected(null)} onToggle=${togglePause} onCancel=${cancel} pending=${pending[selectedItem.gid]} />`}
     </div>
-    <${AddDialog} open=${adding} onClose=${() => setAdding(false)} />
     <${CancelDialog} item=${cancelling} onClose=${() => setCancelling(null)} />`;
 }
 
@@ -392,149 +391,6 @@ function Details({ item, onClose, onToggle, onCancel, pending }) {
       </div>`}
     </div>
   </${Card}>`;
-}
-
-const SOURCE_LABELS = { server: "From the server", redirect: "After redirects", url: "From the link", magnet: "Torrent name" };
-const DOWNLOADABLE = /^(https?|ftp|sftp|magnet):/i;
-
-/** Live add flow: resolves the link and shows where it will land while you type. */
-function AddDialog({ open, onClose }) {
-  const { queue } = useStore(appState);
-  const [url, setUrl] = useState("");
-  const [batch, setBatch] = useState("");
-  const [choice, setChoice] = useState(0);
-  const [custom, setCustom] = useState("");
-  const [directory, setDirectory] = useState("");
-  const [busy, run] = useAction();
-  useEffect(() => {
-    if (!open) return;
-    setUrl("");
-    setBatch("");
-    setDirectory("");
-    navigator.clipboard?.readText?.().then((text) => {
-      if (DOWNLOADABLE.test(text.trim())) setUrl((current) => current || text.trim());
-    }).catch(() => {});
-  }, [open]);
-
-  const links = url.split(/\s+/).filter(Boolean);
-  const multiple = links.length > 1;
-  const batchValue = parseBatch(batch);
-  const batchValid = batchValue !== undefined;
-  const folder = directory.trim();
-
-  const link = usePreview("link", { url: links[0] || "" }, { delay: 380, enabled: open && links.length === 1 });
-  const resolved = link.data?.ok ? link.data.resolved : null;
-  const candidates = resolved?.candidates || [];
-  const isFile = resolved?.kind === "file";
-  const candidatesKey = JSON.stringify(candidates);
-  useEffect(() => {
-    setChoice(0);
-    setCustom(candidates[0]?.name || "");
-  }, [candidatesKey]);
-  const filename = !isFile ? undefined : choice === -1 ? custom.trim() : candidates[choice]?.name;
-  const routeName = filename ?? candidates[0]?.name ?? "";
-
-  const directories = usePreview("directories", {}, { enabled: open });
-  const destination = usePreview("destination", { name: routeName, directory: folder || undefined }, { delay: 180, enabled: open && !!routeName });
-  const dest = destination.fresh ? destination.data : null;
-  const destError = dest?.error || dest?.name_error;
-
-  const existing = queue.batches.find((entry) => entry.target === batchValue);
-  const batchHint = !batchValid ? "Use 0–9999, or leave blank"
-    : batchValue == null ? "Unassigned — runs after numbered batches"
-    : existing ? `Joins batch ${batchValue} (${plural(existing.running + existing.waiting + existing.paused + existing.held, "download")})`
-    : `New batch ${batchValue}`;
-  const ready = batchValid && (multiple || (!!resolved && link.fresh && (!isFile || !!filename) && !!dest && !destError));
-
-  function submit() {
-    if (!ready || busy) return;
-    run("add", async () => {
-      const common = { batch: batchValue, directory: folder || undefined };
-      if (multiple) {
-        let added = 0;
-        try {
-          for (const each of links) {
-            await request("add_download", { url: each, ...common });
-            added += 1;
-          }
-        } catch (error) {
-          throw new Error(`Added ${added} of ${links.length}: ${error.message}`);
-        }
-        toast(`Added ${plural(added, "download")}`);
-      } else {
-        const { data } = await request("add_download", { url: links[0], filename, ...common });
-        toast(`Added ${data.name}`, { desc: data.directory });
-      }
-      onClose();
-    });
-  }
-
-  let resolution = null;
-  if (links.length === 0) {
-    resolution = html`<${StatusLine}>HTTP(S), FTP, SFTP and magnet links · paste several to add them all</${StatusLine}>`;
-  } else if (multiple) {
-    resolution = html`<div class="resolve-card ready"><div class="row"><${Icon} name="layers" size=${14} /><strong>${plural(links.length, "link")}</strong>
-      <span class="muted">· each uses its best filename</span></div></div>`;
-  } else if (!resolved) {
-    resolution = html`<div class="resolve-card">${link.loading || !link.data
-      ? html`<${StatusLine} loading>Checking the link…</${StatusLine}>`
-      : html`<${StatusLine} tone="error" icon="alert">${link.data.error}</${StatusLine}>`}</div>`;
-  } else {
-    const kindBadge = resolved.kind === "file" ? (resolved.total_bytes ? formatBytes(resolved.total_bytes) : "file") : resolved.kind;
-    resolution = html`<div class="resolve-card ready">
-      <div class="row">
-        <${Icon} name=${isFile ? "file" : "magnet"} size=${14} />
-        <strong class="truncate grow">${routeName}</strong>
-        ${link.loading ? html`<${Spinner} />` : html`<${Badge} variant=${isFile ? "ok" : "info"} class=${resolved.total_bytes ? "mono" : ""}>${kindBadge}</${Badge}>`}
-      </div>
-      ${resolved.final_url && resolved.final_url !== links[0] && html`<div class="muted truncate" style="font-size:12px" title=${resolved.final_url}>↳ redirects to ${resolved.final_url}</div>`}
-      ${resolved.warning && html`<${StatusLine} tone="warn" icon="alert">${resolved.warning}</${StatusLine}>`}
-      ${isFile && html`<div class="col" role="radiogroup" aria-label="Filename">
-        ${candidates.map((entry, index) => html`<label class=${`choice ${choice === index ? "checked" : ""}`}>
-          <input type="radio" name="fname" checked=${choice === index} onChange=${() => setChoice(index)} />
-          <span><small>${SOURCE_LABELS[entry.source] || entry.source}</small><span class="truncate">${entry.name}</span></span></label>`)}
-        <label class=${`choice ${choice === -1 ? "checked" : ""}`}>
-          <input type="radio" name="fname" checked=${choice === -1} onChange=${() => setChoice(-1)} />
-          <span><small>Custom</small><input class="input input-sm" value=${custom} onFocus=${() => setChoice(-1)}
-            onInput=${(event) => { setChoice(-1); setCustom(event.target.value); }} aria-label="Custom filename" /></span>
-        </label>
-      </div>`}
-      ${dest && html`<div class="dest"><${Icon} name="folder" size=${13} />
-        ${destError ? html`<span class="err">${destError}</span>`
-          : html`<span class="mono truncate grow" title=${dest.destination}>${dest.destination}</span>
-            ${!dest.exists && html`<${Badge} variant="warn">new folder</${Badge}>`}
-            <${Badge} class="mono">${dest.overridden ? "chosen" : dest.rule == null ? "default folder" : `rule ${dest.rule + 1}`}</${Badge}>`}
-      </div>`}
-    </div>`;
-  }
-
-  return html`<${Dialog} open=${open} onClose=${onClose} title="Add download" desc="We check the link as you type." wide
-    footer=${html`<span class="muted grow" style="font-size:12px">${ready ? html`<${Kbd}>Ctrl</${Kbd}><${Kbd}>Enter</${Kbd}> to add` : ""}</span>
-      <${Button} variant="ghost" onClick=${onClose}>Cancel</${Button}>
-      <${Button} variant="primary" icon="plus" disabled=${!ready} loading=${busy === "add"} onClick=${submit}>
-        ${multiple ? `Add ${links.length}` : "Add download"}</${Button}>`}>
-    <div onKeyDown=${(event) => { if (event.key === "Enter" && (event.ctrlKey || event.metaKey || !multiple)) { event.preventDefault(); submit(); } }} class="col" style="gap:12px">
-      <div class="field">
-        <span class="field-label">Link</span>
-        <textarea class="input mono" rows=${Math.min(6, Math.max(1, url.split("\n").length))} autofocus spellcheck="false"
-          placeholder="https://example.com/file.iso  or  magnet:?xt=…" value=${url} onInput=${(event) => setUrl(event.target.value)}></textarea>
-      </div>
-      ${resolution}
-      <div class="row wrap" style="gap:12px;align-items:flex-start">
-        <div class="field grow" style="min-width:220px">
-          <span class="field-label">Folder <span class="muted">· optional</span></span>
-          <input class=${`input mono ${dest?.error && folder ? "invalid" : ""}`} list="add-folders" placeholder="Chosen by your folder rules"
-            spellcheck="false" value=${directory} onInput=${(event) => setDirectory(event.target.value)} />
-          <datalist id="add-folders">${(directories.data?.directories || []).map((entry) => html`<option value=${entry.path}>${entry.source}</option>`)}</datalist>
-        </div>
-        <div class="field" style="width:220px">
-          <span class="field-label">Batch <span class="muted">· optional</span></span>
-          <input class=${`input ${batchValid ? "" : "invalid"}`} inputmode="numeric" placeholder="unassigned" value=${batch} onInput=${(event) => setBatch(event.target.value)} />
-          <${StatusLine} tone=${batchValid ? "" : "error"}>${batchHint}</${StatusLine}>
-        </div>
-      </div>
-    </div>
-  </${Dialog}>`;
 }
 
 function CancelDialog({ item, onClose }) {

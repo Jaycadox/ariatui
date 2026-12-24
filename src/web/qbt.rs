@@ -1,11 +1,16 @@
 //! Enough of the qBittorrent Web API for Sonarr, Radarr, and friends to
 //! hand torrents to AriaTUI. Access is governed by the same gate as the web
 //! UI; the login endpoint accepts anything because the gate already decided.
+//!
+//! When AriaTUI hands its torrents to a real qBittorrent, these clients talk to
+//! that one instead, so they see every torrent as it really is.
 
 use axum::{
     Form, Json, Router,
+    body::Body,
     extract::{Multipart, State},
-    http::{StatusCode, header},
+    http::{Method, Request, StatusCode, header},
+    middleware::Next,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -14,9 +19,12 @@ use serde_json::{Value, json};
 
 use super::WebState;
 use crate::{
-    api::{AddDownload, DownloadStatus, Request, Snapshot, TorrentDownloadSnapshot},
+    api::{AddDownload, DownloadStatus, Request as Ask, Snapshot, TorrentDownloadSnapshot},
     routing::expand_home,
 };
+
+/// Several torrent files in one request.
+pub const MAX_UPLOAD: usize = 64 << 20;
 
 pub fn routes() -> Router<WebState> {
     Router::new()
@@ -49,6 +57,58 @@ pub fn routes() -> Router<WebState> {
             "/api/v2/torrents/toggleSequentialDownload",
             post(toggle_sequential),
         )
+}
+
+/// Paths a client may use on the real qBittorrent. Its settings stay out of
+/// reach except for reading what clients need to know.
+fn passes(method: &Method, path: &str) -> bool {
+    let read_only = [
+        "app/version",
+        "app/webapiVersion",
+        "app/preferences",
+        "app/defaultSavePath",
+    ];
+    path.starts_with("torrents/")
+        || (method == Method::GET
+            && (read_only.contains(&path) || path.starts_with("sync/") || path == "transfer/info"))
+}
+
+pub async fn pass_through(
+    State(web): State<WebState>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    let method = request.method().clone();
+    let Some(path) = request
+        .uri()
+        .path_and_query()
+        .and_then(|path| path.as_str().strip_prefix("/api/v2/"))
+        .map(str::to_string)
+    else {
+        return next.run(request).await;
+    };
+    let bare = path.split('?').next().unwrap_or_default();
+    if !passes(&method, bare) || !web.handle.qbt().takes(None).await {
+        return next.run(request).await;
+    }
+    let content_type = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let body = match axum::body::to_bytes(request.into_body(), MAX_UPLOAD).await {
+        Ok(body) => body.to_vec(),
+        Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+    };
+    let sent = web
+        .handle
+        .qbt()
+        .forward(method, &path, content_type.as_deref(), body)
+        .await;
+    match sent {
+        Ok((status, kind, body)) => (status, [(header::CONTENT_TYPE, kind)], body).into_response(),
+        Err(error) => (StatusCode::SERVICE_UNAVAILABLE, error.message).into_response(),
+    }
 }
 
 async fn ok() -> &'static str {
@@ -259,7 +319,7 @@ async fn add(State(web): State<WebState>, multipart: Multipart) -> Response {
             .cloned()
     });
     for url in form.urls {
-        let request = Request::AddDownload(AddDownload {
+        let request = Ask::AddDownload(AddDownload {
             url,
             directory: directory.clone(),
             paused: form.paused,
@@ -304,11 +364,7 @@ fn selected(snapshot: &Snapshot, hashes: &str) -> Vec<TorrentDownloadSnapshot> {
         .collect()
 }
 
-async fn for_each(
-    web: &WebState,
-    hashes: &str,
-    request: impl Fn(String) -> Request,
-) -> &'static str {
+async fn for_each(web: &WebState, hashes: &str, request: impl Fn(String) -> Ask) -> &'static str {
     for torrent in selected(&web.handle.snapshot(), hashes) {
         // qBittorrent answers "Ok." even when a torrent is already gone.
         let _ = web.handle.request(request(torrent.gid)).await;
@@ -318,23 +374,15 @@ async fn for_each(
 
 async fn delete(State(web): State<WebState>, Form(form): Form<HashForm>) -> &'static str {
     let delete_files = truthy(&form.delete_files);
-    for_each(&web, &form.hashes, |gid| Request::Cancel {
-        gid,
-        delete_files,
-    })
-    .await
+    for_each(&web, &form.hashes, |gid| Ask::Cancel { gid, delete_files }).await
 }
 
 async fn pause(State(web): State<WebState>, Form(form): Form<HashForm>) -> &'static str {
-    for_each(&web, &form.hashes, |gid| Request::Pause {
-        gid,
-        force: true,
-    })
-    .await
+    for_each(&web, &form.hashes, |gid| Ask::Pause { gid, force: true }).await
 }
 
 async fn resume(State(web): State<WebState>, Form(form): Form<HashForm>) -> &'static str {
-    for_each(&web, &form.hashes, |gid| Request::Resume { gid }).await
+    for_each(&web, &form.hashes, |gid| Ask::Resume { gid }).await
 }
 
 async fn toggle_sequential(

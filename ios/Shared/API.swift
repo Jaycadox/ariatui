@@ -70,6 +70,14 @@ struct API {
         return added.data
     }
 
+    /// A request whose reply matters.
+    func ask<T: Decodable>(_ method: String, _ params: [String: Any]? = nil) async throws -> T {
+        guard let payload = try await reply(to: method, params, as: T.self).payload else {
+            throw APIError(kind: .rejected, message: "\(device.name) sent an empty reply.")
+        }
+        return payload.data
+    }
+
     func preview<T: Decodable>(_ type: String, _ fields: [String: Any] = [:]) async throws -> T {
         try await send("api/preview", body: fields.merging(["type": type]) { $1 })
     }

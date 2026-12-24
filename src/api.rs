@@ -10,6 +10,10 @@ use std::{collections::BTreeMap, fmt};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
+    qbt::model::{
+        LabelChange, PreferenceGroup, QbtLogin, QbtSnapshot, Torrent, TorrentAction,
+        TorrentDetails, TorrentMeta, TorrentOptions, TorrentsTo,
+    },
     routing::RoutingRule,
     state::{CancelBehavior, Limit, SpeedMode, TorrentStreamingMode},
     webhook::PingMode,
@@ -78,6 +82,43 @@ pub enum Request {
     SyncSchedule(ScheduleSync),
     /// Stop following another machine's schedule, keeping it as it is now.
     StopScheduleSync,
+    /// Connect to qBittorrent with a login, an address, or both.
+    ConnectQbittorrent(QbtLogin),
+    /// Forget qBittorrent's address and login, and look for it again.
+    ForgetQbittorrent,
+    /// Read a `.torrent` file before adding it.
+    InspectTorrent {
+        #[serde(default)]
+        url: String,
+        /// The file itself, as base64.
+        #[serde(default)]
+        file: Option<String>,
+    },
+    /// The files, trackers, and peers of a torrent in qBittorrent.
+    TorrentDetails {
+        hash: String,
+    },
+    /// Do something to torrents in qBittorrent; `["all"]` means all of them.
+    Torrents {
+        hashes: Vec<String>,
+        #[serde(flatten)]
+        action: TorrentAction,
+    },
+    /// Create, change, or remove a category or tag.
+    TorrentLabels(LabelChange),
+    /// Get a torrent back as a `.torrent` file.
+    ExportTorrent {
+        hash: String,
+    },
+    /// Switch qBittorrent between its normal and alternative limits.
+    AlternativeLimits {
+        enabled: bool,
+    },
+    /// qBittorrent's own settings.
+    TorrentPreferences,
+    SetTorrentPreferences {
+        values: serde_json::Map<String, serde_json::Value>,
+    },
 }
 
 impl Request {
@@ -90,6 +131,10 @@ impl Request {
                 | Self::Subscribe
                 | Self::ResolveUrl { .. }
                 | Self::FindMachines
+                | Self::InspectTorrent { .. }
+                | Self::TorrentDetails { .. }
+                | Self::ExportTorrent { .. }
+                | Self::TorrentPreferences
         )
     }
 }
@@ -109,6 +154,9 @@ pub struct AddDownload {
     /// Retrying with the same key returns the original download instead of
     /// adding a duplicate.
     pub idempotency_key: Option<String>,
+    /// A `.torrent` file as base64, instead of a link.
+    pub torrent_file: Option<String>,
+    pub torrent: TorrentOptions,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,7 +210,21 @@ pub struct SettingsPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub web_ui: Option<WebUiPatch>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub qbittorrent: Option<QbtPatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub remembered_cancel_behavior: Option<CancelBehavior>,
+}
+
+/// How AriaTUI and qBittorrent work together.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QbtPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torrents_to: Option<TorrentsTo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync_speed: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -231,6 +293,17 @@ pub enum Payload {
     Resolved(ResolvedUrl),
     Added(AddedDownload),
     Machines(Vec<Machine>),
+    TorrentMeta(TorrentMeta),
+    TorrentDetails(TorrentDetails),
+    TorrentPreferences(Vec<PreferenceGroup>),
+    TorrentFile(ExportedTorrent),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportedTorrent {
+    pub name: String,
+    /// The `.torrent` file as base64.
+    pub file: String,
 }
 
 /// Another machine running AriaTUI.
@@ -480,6 +553,9 @@ pub struct Snapshot {
     pub history_downloads: Vec<DownloadItem>,
     /// Recent problems worth showing, newest last.
     pub warnings: Vec<String>,
+    pub qbittorrent: QbtSnapshot,
+    /// Every torrent in qBittorrent, newest first.
+    pub qbt_torrents: Vec<Torrent>,
 }
 
 impl Snapshot {
@@ -498,6 +574,8 @@ impl Snapshot {
             current_downloads: Vec::new(),
             history_downloads: Vec::new(),
             warnings: self.warnings.clone(),
+            qbittorrent: self.qbittorrent.clone(),
+            qbt_torrents: Vec::new(),
         }
     }
 

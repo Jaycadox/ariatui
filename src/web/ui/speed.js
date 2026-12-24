@@ -2,11 +2,12 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   html, Icon, appState, request, updateSettings, useStore, useAction, useAutosave, useDraft, toast, toastError,
-  formatCap, formatSpeed, formatLimit, shortLimit, parseLimit, DAYS, DAYS_LONG, hh, plural,
+  formatCap, formatSpeed, formatLimit, shortLimit, parseLimit, DAYS, DAYS_LONG, hh, plural, totalDown,
 } from "./lib.js";
 import {
   Badge, Button, Card, CardHead, Dialog, Popover, MenuItem, Segmented, SaveState, SpeedInput, SpeedStatus, StatusLine, Kbd,
 } from "./components.js";
+import { ShareBar } from "./torrents.js";
 
 /* ---------- color: one blue ramp, dark = slow cap, light = fast cap ---------- */
 // Sequential steps 600 → 100 of the blue ramp; the darkest step still clears 2:1 on black.
@@ -64,7 +65,7 @@ export function SpeedPage() {
           <div class="grow"></div>
           <div class="col" style="gap:2px;text-align:right;white-space:nowrap">
             <span class="muted" style="font-size:11.5px">Downloading at</span>
-            <strong class="tabular">${formatSpeed(state.global.download_speed_bps)}</strong>
+            <strong class="tabular">${formatSpeed(totalDown(state))}</strong>
           </div>
         </div>
       </${Card}>
@@ -72,6 +73,7 @@ export function SpeedPage() {
         extra=${!scheduled && html`<span class="badge ok">in effect</span>`} />
       <${LimitCard} title="Your usual connection speed" desc="Makes scheduled ETAs realistic" field="usual_internet_speed" bps=${scheduler.usual_internet_speed_bps} />
     </div>
+    <${ShareBar} />
     <${ScheduleEditor} />`;
 }
 

@@ -66,7 +66,7 @@ final class WalkthroughTests: XCTestCase {
         app.tabBars.buttons["Settings"].tap()
         sleep(1)
         shot("settings")
-        for page in ["Devices", "Folders", "Torrents", "Discord alerts", "Access", "Status"] {
+        for page in ["Devices", "Folders", "Built-in torrents", "qBittorrent", "Discord alerts", "Access", "Status"] {
             app.staticTexts[page].firstMatch.tap()
             wait(app.navigationBars[page])
             sleep(1)
@@ -75,6 +75,121 @@ final class WalkthroughTests: XCTestCase {
             shot("settings-" + page.lowercased().replacingOccurrences(of: " ", with: "-"))
             app.navigationBars.buttons.firstMatch.tap()
         }
+    }
+
+    /// Needs a qBittorrent with "Sintel (2010) 4K" downloading and "Tears of
+    /// Steel (2012)" stopped.
+    func testTorrents() {
+        openPaired()
+        app.tabBars.buttons["Torrents"].tap()
+        let row = app.staticTexts["Sintel (2010) 4K"].firstMatch
+        wait(row)
+        sleep(4)
+        shot("torrents")
+        expectNoAddresses()
+        row.tap()
+        wait(app.navigationBars["Torrent"])
+        sleep(4)
+        shot("torrent")
+        app.segmentedControls.buttons["Files"].tap()
+        let skip = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS 'German.srt'")).firstMatch
+        wait(skip)
+        shot("torrent-files")
+        app.segmentedControls.buttons["Trackers"].tap()
+        sleep(1)
+        shot("torrent-trackers")
+        app.segmentedControls.buttons["Peers"].tap()
+        sleep(1)
+        shot("torrent-peers")
+        app.segmentedControls.buttons["Info"].tap()
+        app.staticTexts["Limits"].firstMatch.tap()
+        wait(app.navigationBars["Limits"])
+        app.segmentedControls.buttons["When…"].tap()
+        shot("torrent-limits")
+        app.buttons["Cancel"].firstMatch.tap()
+        app.navigationBars.buttons.firstMatch.tap()
+
+        let stopped = app.staticTexts["Tears of Steel (2012)"].firstMatch
+        wait(stopped)
+        stopped.press(forDuration: 1.2)
+        sleep(1)
+        shot("torrent-menu")
+        app.buttons["Category and tags…"].firstMatch.tap()
+        wait(app.navigationBars["Labels"])
+        shot("torrent-labels")
+        app.buttons["Cancel"].firstMatch.tap()
+
+        sleep(1)
+        // By position: right after a sheet closes, iOS 15 still reports where
+        // the button was behind it.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.805, dy: 0.082)).tap()
+        wait(app.buttons["qBittorrent settings"].firstMatch, 4)
+        shot("torrent-options")
+        app.buttons["qBittorrent settings"].firstMatch.tap()
+        wait(app.navigationBars["qBittorrent"])
+        sleep(2)
+        shot("qbt-settings")
+        app.swipeUp()
+        app.staticTexts["Queue"].firstMatch.tap()
+        wait(app.navigationBars["Queue"])
+        sleep(1)
+        shot("qbt-queue")
+    }
+
+    /// Menus have to survive the screen behind them refreshing.
+    func testMenusStayOpen() {
+        openPaired()
+        for (tab, menu, item) in [("Downloads", "Queue options", "Pause all"), ("Torrents", "Torrent options", "qBittorrent settings")] {
+            app.tabBars.buttons[tab].tap()
+            sleep(2)
+            app.buttons[menu].firstMatch.tap()
+            wait(app.buttons[item].firstMatch, 3)
+            sleep(5)
+            shot("menu-" + tab.lowercased())
+            XCTAssert(app.buttons[item].firstMatch.exists, "the menu on \(tab) closed by itself")
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.9)).tap()
+            sleep(1)
+        }
+    }
+
+    /// Adds a torrent by link, leaving out a file, then removes it. Needs
+    /// `TEST_RUNNER_TORRENT_URL`, a link to a torrent with several files.
+    func testAddingATorrent() throws {
+        guard let link = ProcessInfo.processInfo.environment["TORRENT_URL"] else { throw XCTSkip("no torrent to add") }
+        openPaired()
+        app.tabBars.buttons["Torrents"].tap()
+        app.buttons["Add torrent"].firstMatch.tap()
+        let field = app.textFields["Link or magnet"]
+        wait(field)
+        field.tap()
+        field.typeText(link)
+        let files = app.staticTexts["Files"].firstMatch
+        wait(files, 12)
+        sleep(1)
+        shot("add-torrent")
+        field.typeText("\n")
+        sleep(1)
+        files.tap()
+        wait(app.navigationBars["Files"])
+        let skip = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Skip 02'")).firstMatch
+        wait(skip)
+        skip.tap()
+        sleep(1)
+        shot("add-torrent-files")
+        app.navigationBars.buttons.firstMatch.tap()
+        wait(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS '7 of 8'")).firstMatch)
+        app.buttons["Download"].firstMatch.tap()
+        let row = app.staticTexts["LibriVox - Sherlock Holmes"].firstMatch
+        wait(row, 12)
+        sleep(2)
+        shot("torrent-added")
+        row.swipeLeft()
+        app.buttons["Remove"].firstMatch.tap()
+        wait(app.buttons["Remove and delete files"])
+        shot("torrent-remove")
+        app.buttons["Remove and delete files"].tap()
+        let gone = expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: row)
+        wait(for: [gone], timeout: 10)
     }
 
     /// Needs a second machine on the same tailnet as the first.

@@ -9,6 +9,9 @@ struct SpeedView: View {
             List {
                 if session.hasState {
                     limits
+                    if config.qbt.link == .connected, config.qbt.speed.sync, config.scheduler.effectiveLimit != nil {
+                        Section { ShareBar().padding(.vertical, 6) } header: { Text("Shared with qBittorrent") }
+                    }
                     ScheduleSection(scheduler: config.scheduler)
                 }
             }

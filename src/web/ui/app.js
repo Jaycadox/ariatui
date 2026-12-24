@@ -3,20 +3,22 @@ import { render } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import {
   html, Icon, appState, connection, samples, route, navigate, useStore, startStream, toastError, updateSettings,
-  formatSpeed, formatCap, parseLimit, formatLimit, useAction, DAYS, hh, useHotkey,
+  formatSpeed, formatCap, parseLimit, formatLimit, useAction, DAYS, hh, useHotkey, totalDown, totalUp,
 } from "./lib.js";
 import { Button, Popover, MenuItem, Sparkline, Toaster, LiveDot, Spinner, SpeedInput } from "./components.js";
 import { DownloadsPage } from "./downloads.js";
 import { ActivityPage } from "./activity.js";
 import { SpeedPage } from "./speed.js";
-import { FoldersPage, TorrentsPage, AlertsPage, AccessPage, PairDialog } from "./settings.js";
+import { TorrentsPage, isDownloading } from "./torrents.js";
+import { AddDialog, DropZone } from "./add.js";
+import { FoldersPage, AlertsPage, AccessPage, PairDialog } from "./settings.js";
 
 const PAGES = [
   { path: "/current", label: "Downloads", icon: "download", key: "1", page: DownloadsPage },
-  { path: "/history", label: "Activity", icon: "history", key: "2", page: ActivityPage },
-  { path: "/scheduler", label: "Speed", icon: "gauge", key: "3", page: SpeedPage },
-  { path: "/routing", label: "Folders", icon: "folder", key: "4", page: FoldersPage },
-  { path: "/torrents", label: "Torrents", icon: "magnet", key: "5", page: TorrentsPage },
+  { path: "/torrents", label: "Torrents", icon: "magnet", key: "2", page: TorrentsPage },
+  { path: "/history", label: "Activity", icon: "history", key: "3", page: ActivityPage },
+  { path: "/scheduler", label: "Speed", icon: "gauge", key: "4", page: SpeedPage },
+  { path: "/routing", label: "Folders", icon: "folder", key: "5", page: FoldersPage },
   { path: "/webhooks", label: "Alerts", icon: "bell", key: "6", page: AlertsPage },
   { path: "/web-ui", label: "Access", icon: "shield", key: "7", page: AccessPage },
 ];
@@ -25,9 +27,9 @@ function Throughput() {
   const state = useStore(appState);
   const { global } = useStore(samples);
   return html`<div class="throughput" aria-label="Live throughput">
-    <span class="stat" data-tip="Download speed" data-tip-pos="bottom"><${Icon} name="down" size=${12} />${formatSpeed(state.global.download_speed_bps)}</span>
+    <span class="stat" data-tip="Download speed" data-tip-pos="bottom"><${Icon} name="down" size=${12} />${formatSpeed(totalDown(state))}</span>
     <${Sparkline} values=${global.map((sample) => sample.down)} width=${72} height=${18} />
-    <span class="stat up" data-tip="Upload speed" data-tip-pos="bottom"><${Icon} name="up" size=${12} />${formatSpeed(state.global.upload_speed_bps)}</span>
+    <span class="stat up" data-tip="Upload speed" data-tip-pos="bottom"><${Icon} name="up" size=${12} />${formatSpeed(totalUp(state))}</span>
   </div>`;
 }
 
@@ -90,18 +92,22 @@ function ConnectionDot() {
 }
 
 function Nav({ path }) {
-  const downloads = useStore(appState).current_downloads.length;
+  const state = useStore(appState);
+  const downloads = state.current_downloads.length;
+  const torrents = state.qbt_torrents.filter(isDownloading).length;
   return html`<nav class="nav" aria-label="Main">
     ${PAGES.map((page) => html`<a href=${page.path} class=${path === page.path ? "active" : ""} aria-current=${path === page.path ? "page" : undefined}
       onClick=${(event) => { if (event.metaKey || event.ctrlKey || event.button) return; event.preventDefault(); navigate(page.path); }}>
       <${Icon} name=${page.icon} size=${14} /><span class="label">${page.label}</span>
       ${page.path === "/current" && downloads > 0 && html`<span class="count">${downloads}</span>`}
+      ${page.path === "/torrents" && torrents > 0 && html`<span class="count">${torrents}</span>`}
     </a>`)}
   </nav>`;
 }
 
 function useLiveTitle(label) {
-  const speed = useStore(appState)?.global.download_speed_bps;
+  const state = useStore(appState);
+  const speed = state && totalDown(state);
   useEffect(() => {
     document.title = speed ? `↓ ${formatSpeed(speed)} · ${label} · AriaTUI` : `${label} · AriaTUI`;
   }, [speed, label]);
@@ -152,6 +158,8 @@ function App() {
     </header>
     <main class="page"><${Page} key=${page.path} /></main>
     <${PairDialog} open=${pairing} onClose=${() => setPairing(false)} />
+    <${AddDialog} />
+    <${DropZone} />
     <${Toaster} />`;
 }
 

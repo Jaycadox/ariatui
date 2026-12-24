@@ -21,7 +21,7 @@ use super::{
     AppContext,
     aria2::{Aria2, Rpc},
     fleet::ScheduleChange,
-    notify::Notifier,
+    notify::{self, Notifier},
     queue::{self, QueueAction, QueueBook},
     retry::RetryBook,
 };
@@ -35,6 +35,7 @@ use crate::{
     history::{self, HistoryFile},
     links::{self, Scheme},
     persist::JsonFile,
+    qbt::{EngineView, Qbt, QbtView},
     routing, schedule,
     speed::RollingSpeedTracker,
     state::{Settings, TorrentStreamingMode, validate_queue_batch},
@@ -89,6 +90,10 @@ pub struct Engine {
     warnings: Warnings,
     web: watch::Receiver<WebRuntime>,
     published: watch::Sender<Arc<Snapshot>>,
+    qbt: Qbt,
+    qbt_view: watch::Receiver<Arc<QbtView>>,
+    /// How many finished torrents were announced.
+    qbt_announced: usize,
     /// The latest reconciled view, used to answer requests.
     current: Vec<DownloadItem>,
     torrent_list: Vec<TorrentDownloadSnapshot>,
@@ -103,6 +108,7 @@ impl Engine {
         app: Arc<AppContext>,
         settings: Settings,
         web: watch::Receiver<WebRuntime>,
+        qbt: Qbt,
     ) -> Result<(Self, watch::Receiver<Arc<Snapshot>>)> {
         let paths = &app.paths;
         let torrents =
@@ -123,6 +129,9 @@ impl Engine {
             warnings: Warnings::default(),
             web,
             published,
+            qbt_view: qbt.subscribe(),
+            qbt,
+            qbt_announced: 0,
             current: Vec::new(),
             torrent_list: Vec::new(),
             torrent_limit: None,
@@ -160,6 +169,10 @@ impl Engine {
                     Ok(()) => self.publish(),
                     Err(_) => web_open = false,
                 },
+                Ok(()) = self.qbt_view.changed() => {
+                    self.announce_torrents();
+                    self.publish();
+                }
             }
         }
     }
@@ -220,7 +233,17 @@ impl Engine {
             | Request::EnableHttps
             | Request::FindMachines
             | Request::SyncSchedule(_)
-            | Request::StopScheduleSync => {
+            | Request::StopScheduleSync
+            | Request::ConnectQbittorrent(_)
+            | Request::ForgetQbittorrent
+            | Request::InspectTorrent { .. }
+            | Request::TorrentDetails { .. }
+            | Request::Torrents { .. }
+            | Request::TorrentLabels(_)
+            | Request::ExportTorrent { .. }
+            | Request::AlternativeLimits { .. }
+            | Request::TorrentPreferences
+            | Request::SetTorrentPreferences { .. } => {
                 unreachable!("answered by the daemon handle without the engine")
             }
             Request::AddDownload(add) => return self.add_download(add, resolved).await.map(Some),
@@ -684,7 +707,8 @@ impl Engine {
 
     async fn reconcile(&mut self) {
         let started = Instant::now();
-        let limit = schedule::effective_limit(Local::now(), &self.settings);
+        let whole_limit = schedule::effective_limit(Local::now(), &self.settings);
+        let limit = self.qbt_view.borrow().engine_limit(whole_limit);
         if self.torrent_limit != Some(limit) {
             self.torrents.apply_download_limit(limit);
             self.torrent_limit = Some(limit);
@@ -761,6 +785,15 @@ impl Engine {
             num_stopped: self.history.get().items.len() as u64,
         };
         self.current = current;
+        self.qbt.update(EngineView {
+            enabled: self.settings.qbittorrent_enabled,
+            torrents_to: self.settings.qbittorrent_torrents_to,
+            sync_speed: self.settings.qbittorrent_sync_speed,
+            limit: whole_limit,
+            downloading: self.global.num_active > 0,
+            speed: self.global.download_speed_bps,
+            web_port: self.settings.web_ui_port,
+        });
 
         let daily_failures = self.process_retries(rpc.as_ref()).await;
         // Without an answer from aria2, a missing download isn't a gone one:
@@ -818,12 +851,28 @@ impl Engine {
             .edit(|queue| queue.retain(|gid| live.contains(gid)));
     }
 
+    /// Send alerts for torrents AriaTUI added that finished.
+    fn announce_torrents(&mut self) {
+        let view = self.qbt_view.borrow_and_update().clone();
+        let finished = view.finished.iter().skip(self.qbt_announced);
+        let messages = finished
+            .filter_map(|hash| view.find(hash))
+            .map(|torrent| notify::describe(&torrent.as_download()))
+            .collect();
+        self.qbt_announced = view.finished.len();
+        self.post_alerts(messages);
+    }
+
     fn notify(&mut self, daily_failures: &[String]) {
         let messages = self.notifier.observe(
             &self.history.get().items,
             self.aria2.status().restart_count,
             daily_failures,
         );
+        self.post_alerts(messages);
+    }
+
+    fn post_alerts(&self, messages: Vec<notify::Message>) {
         let Some(hook) = Webhook::configured(
             &self.settings.discord_webhook_url,
             self.settings.webhook_ping_mode,
@@ -856,6 +905,7 @@ impl Engine {
         let settings = &self.settings;
         let paths = &self.app.paths;
         let web = self.web.borrow().clone();
+        let qbt = self.qbt_view.borrow().clone();
         let mut history = self.history.get().items.clone();
         queue::attach_metadata(self.queue.get(), &mut history);
         let mut scheduler = schedule::snapshot(Local::now(), settings);
@@ -911,6 +961,8 @@ impl Engine {
             current_downloads: self.current.clone(),
             history_downloads: history,
             warnings: self.warnings.current(),
+            qbittorrent: qbt.status.clone(),
+            qbt_torrents: qbt.torrents.clone(),
         }
     }
 }

@@ -85,6 +85,7 @@ impl Tab {
                 ("m/space", "cycle streaming mode"),
                 ("enter/e", "edit sizes"),
                 ("a", "add link"),
+                ("C", "connect qBittorrent"),
             ],
             Self::Routing => &[
                 ("a", "add rule"),
@@ -107,9 +108,36 @@ impl Tab {
     }
 }
 
+/// The Torrents tab while qBittorrent is in use.
+pub const QBT_KEYS: &[(&str, &str)] = &[
+    ("a", "add"),
+    ("space", "start/stop"),
+    ("F", "files"),
+    ("x", "remove"),
+    ("d", "next detail"),
+    ("t", "category, tags"),
+    ("L", "limits"),
+    ("/", "search"),
+    ("f", "filter"),
+    ("s", "sort"),
+    ("S", "settings"),
+    ("J/K", "queue"),
+    ("m", "move files"),
+    ("n", "rename"),
+    ("o", "in order"),
+    ("!", "ignore queue"),
+    ("r", "more peers"),
+    ("v", "check files"),
+    ("T", "alternative limits"),
+    ("Y", "share speed limit"),
+    ("C", "connection"),
+    ("enter", "details"),
+];
+
 pub const GLOBAL_KEYS: &[(&str, &str)] = &[
     ("q / ctrl-c", "quit"),
     ("?", "help"),
+    ("M", "switch server"),
     ("tab/shift-tab, h/l, ←/→", "switch tab"),
     ("1-7", "jump to tab"),
     ("j/k, ↑/↓", "move"),

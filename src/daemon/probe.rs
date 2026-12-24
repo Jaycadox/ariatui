@@ -14,6 +14,7 @@ use reqwest::{
 use crate::{
     api::{ApiError, FilenameCandidate, FilenameSource, LinkKind, ResolvedUrl},
     links::{self, Scheme},
+    qbt::MAX_TORRENT_BYTES,
 };
 
 /// A preview followed by an add should not probe the server twice.
@@ -71,6 +72,31 @@ impl Prober {
         cache.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
         cache.insert(url.into(), (Instant::now(), resolved.clone()));
         Ok(resolved)
+    }
+
+    /// Fetch a `.torrent` file.
+    pub async fn torrent(&self, url: &str) -> Result<Vec<u8>, ApiError> {
+        if !links::is_http(url) {
+            return Err(ApiError::invalid("that isn't a link to a .torrent file"));
+        }
+        let failed = |error: reqwest::Error| {
+            ApiError::unavailable(format!("could not fetch the torrent: {error}"))
+        };
+        let mut response = self
+            .client
+            .get(url.trim())
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(failed)?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(failed)? {
+            bytes.extend_from_slice(&chunk);
+            if bytes.len() > MAX_TORRENT_BYTES {
+                return Err(ApiError::invalid("that file is too big to be a torrent"));
+            }
+        }
+        Ok(bytes)
     }
 
     fn cached(&self, url: &str) -> Option<ResolvedUrl> {

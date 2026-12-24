@@ -175,7 +175,7 @@ export function MenuItem({ icon, children, desc, on, danger, onClick, kbd }) {
   </button>`;
 }
 
-export function Dialog({ open, onClose, title, desc, children, footer, wide }) {
+export function Dialog({ open, onClose, title, desc, children, footer, wide, class: className = "" }) {
   const ref = useRef();
   useEffect(() => {
     if (!open) return undefined;
@@ -190,7 +190,7 @@ export function Dialog({ open, onClose, title, desc, children, footer, wide }) {
   }, [open]);
   if (!open) return null;
   return html`<div class="overlay" onPointerDown=${(event) => event.target === event.currentTarget && onClose()}>
-    <div class=${`dialog ${wide ? "wide" : ""}`} role="dialog" aria-modal="true" aria-label=${title} ref=${ref}>
+    <div class=${`dialog ${wide ? "wide" : ""} ${className}`} role="dialog" aria-modal="true" aria-label=${title} ref=${ref}>
       <div class="dialog-head">
         <div class="grow"><div class="dialog-title">${title}</div>${desc && html`<div class="dialog-desc">${desc}</div>`}</div>
         <${Button} variant="ghost" size="sm" icon="x" aria-label="Close" onClick=${onClose} />

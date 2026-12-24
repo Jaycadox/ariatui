@@ -189,6 +189,69 @@ export async function request(remote, method, params) {
   return reply.payload;
 }
 
+/** The state after one `delta` event (see src/web/stream.rs). */
+function mergeDelta(state, delta) {
+  const next = { ...state, ...delta };
+  for (const [list, key] of [["current_downloads", "gid"], ["history_downloads", "gid"], ["qbt_torrents", "hash"]]) {
+    const change = delta[`${list}_delta`];
+    if (!change) continue;
+    const items = new Map(state[list].map((item) => [item[key], item]));
+    for (const item of change.changed) items.set(item[key], { ...items.get(item[key]), ...item });
+    next[list] = (change.order || state[list].map((item) => item[key])).map((id) => items.get(id));
+    delete next[`${list}_delta`];
+  }
+  return next;
+}
+
+/** Calls `onState` with a remote's state whenever it changes. Returns a stop function. */
+export function followState(remote, onState) {
+  const controller = new AbortController();
+  let state = null;
+  const handle = (block) => {
+    const field = (name) => block.split("\n").filter((line) => line.startsWith(`${name}:`)).map((line) => line.slice(name.length + 1).trimStart()).join("\n");
+    const data = field("data");
+    if (!data) return;
+    state = field("event") === "delta" ? mergeDelta(state, JSON.parse(data)) : JSON.parse(data);
+    onState(state);
+  };
+  const connect = async () => {
+    const response = await fetch(`${remote.base_url}/api/events?delta=true`, { credentials: "omit", cache: "no-store", signal: controller.signal });
+    if (!response.ok) throw new Error(`answered ${response.status}`);
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let pending = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      const blocks = (pending + value).split("\n\n");
+      pending = blocks.pop();
+      blocks.forEach(handle);
+    }
+  };
+  (async () => {
+    while (!controller.signal.aborted) {
+      await connect().catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+  })();
+  return () => controller.abort();
+}
+
+/**
+ * A `.torrent` file fetched with this browser's own cookies, as base64. Private
+ * trackers only hand theirs to someone who is signed in. Must run from a click.
+ */
+export async function fetchTorrentHere(url) {
+  const { origin } = new URL(url);
+  if (!(await browser.permissions.request({ origins: [`${origin}/*`] }))) throw new Error("Firefox wasn't allowed to open that site.");
+  const response = await fetch(url, { credentials: "include" });
+  if (!response.ok) throw new Error(`The site answered ${response.status}.`);
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  if (bytes[0] !== 0x64) throw new Error("The site sent a page instead of a torrent. Sign in there and try again.");
+  let text = "";
+  for (let at = 0; at < bytes.length; at += 0x8000) text += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+  return btoa(text);
+}
+
 /** Whose schedule a remote follows (a device id), and the machines it can sync with. */
 export async function scheduleSync(remote) {
   const [own, machines] = await Promise.all([api(remote, "/api/schedule"), request(remote, "find_machines")]);

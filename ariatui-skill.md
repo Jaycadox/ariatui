@@ -45,7 +45,7 @@ ariatui download list --status active,waiting --name iso --json
 ariatui history list --status error --json
 ariatui download show --gid 2089b05ecca3d829 --json
 ariatui download files --gid 2089b05ecca3d829 --json
-ariatui torrent show --gid torrent:3 --json
+ariatui torrent show torrent:3 --json
 ```
 
 ## Add downloads
@@ -159,7 +159,33 @@ ariatui route set-default ~/Downloads --json
 ## Torrents
 
 ```bash
-ariatui torrent show --gid torrent:3 --json
+ariatui torrent list --state downloading --json     # torrents in qBittorrent
+ariatui torrent inspect ./show.torrent --json       # its files, without adding it
+ariatui download add ./show.torrent --category tv --files 0,2 --json
+ariatui torrent show c540de11 --json                # files, trackers, peers; a name or the start of a hash
+ariatui torrent stop c540de11                       # also: start, recheck, reannounce, force, sequential
+ariatui torrent files c540de11 --skip 3,4 --first 0
+ariatui torrent limit c540de11 --down 5M --up 500K
+ariatui torrent seed-limit c540de11 --ratio 2 --minutes 600
+ariatui torrent category c540de11 --name tv
+ariatui torrent tag c540de11 --add keep
+ariatui torrent move c540de11 --to /srv/media
+ariatui torrent remove c540de11                     # keeps files; --delete-files --yes deletes them
+```
+
+Magnets and `.torrent` files go to qBittorrent when this machine uses it, and get GIDs like `qbt:<hash>` that `download show`, `pause`, `resume`, `cancel` and `wait` accept. If qBittorrent isn't answering, adding a torrent fails on purpose: don't work around that with `--to built-in`, which bypasses its VPN, unless the user asks.
+
+```bash
+ariatui qbittorrent status --json                   # connection, VPN, port, speeds, free space
+ariatui qbittorrent settings queue --json           # its settings, filtered by a word
+ariatui qbittorrent set max_active_downloads 5
+ariatui qbittorrent share-speed on                  # one limit and schedule for both
+```
+
+For the built-in engine:
+
+```bash
+ariatui torrent show torrent:3 --json
 ariatui torrent streaming show --json
 ariatui torrent streaming set start-first --json   # fetch pieces in order for playback
 ```
@@ -189,6 +215,16 @@ ariatui webhook configure --url 'https://discord.com/api/webhooks/...' --ping-mo
 ariatui webhook test --json
 ariatui webhook disable --json
 ```
+
+## Other servers
+
+```bash
+ariatui server list --json                          # saved, and found on the tailnet
+ariatui server add nas --json
+ariatui --server nas download list --json           # any command, on that server
+```
+
+Folders are read by the server the command runs on.
 
 ## Raw API
 

@@ -13,6 +13,8 @@ use super::{
     keys::Tab,
     modal::{Modal, ModalState, SyncChoice},
     plan,
+    servers::ServerJob,
+    torrents::TorrentsView,
 };
 use crate::{
     api::{
@@ -20,6 +22,7 @@ use crate::{
     },
     client::Reply,
     list_view::{self, CurrentFilter, CurrentSort, HistoryFilter, HistorySort},
+    servers::{Server, ServerBook},
 };
 
 const INFO_TOAST: Duration = Duration::from_secs(4);
@@ -34,16 +37,35 @@ pub struct Outgoing {
 
 /// What to do with a request's result.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // short-lived
 pub enum ReplyTo {
     /// Report errors (and `done`, if set) in the status line.
-    Toast { done: Option<String> },
+    Toast {
+        done: Option<String>,
+    },
     /// A modal's submit: close it on success, keep it open with the error on
     /// failure.
-    Modal { id: u64 },
+    Modal {
+        id: u64,
+    },
     /// The add dialog probed a link; offer a filename choice or add it.
-    Resolve { id: u64, add: AddDownload },
+    Resolve {
+        id: u64,
+        add: AddDownload,
+    },
     /// Fill the open schedule sync dialog with the machines found.
-    Machines { id: u64 },
+    Machines {
+        id: u64,
+    },
+    /// Details of the selected torrent, asked for in the background.
+    Details,
+    /// Fill the open settings dialog.
+    Preferences {
+        id: u64,
+    },
+    SavedPreference {
+        id: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -97,9 +119,14 @@ pub struct App {
     pub show_details: bool,
     pub current: ListView<CurrentFilter, CurrentSort>,
     pub history: ListView<HistoryFilter, HistorySort>,
+    pub torrents: TorrentsView,
     selections: [Selection; Tab::ALL.len()],
     pub routing_test: TextInput,
     pub editing_routing_test: bool,
+    /// The other server on screen, if it isn't this machine.
+    pub(super) server: Option<Server>,
+    pub(super) servers: ServerBook,
+    pub(super) server_jobs: Vec<ServerJob>,
     pub modal: Option<ModalState>,
     pub toast: Option<Toast>,
     next_modal_id: u64,
@@ -125,9 +152,13 @@ impl App {
                 filter: HistoryFilter::All,
                 sort: HistorySort::Recent,
             },
+            torrents: TorrentsView::default(),
             selections: Default::default(),
             routing_test: TextInput::default(),
             editing_routing_test: false,
+            server: None,
+            servers: ServerBook::default(),
+            server_jobs: Vec::new(),
             modal: None,
             toast: None,
             next_modal_id: 1,
@@ -166,6 +197,24 @@ impl App {
         self.conn.failed(now, error);
     }
 
+    pub fn with_servers(mut self, servers: ServerBook) -> Self {
+        self.servers = servers;
+        self
+    }
+
+    /// The runtime now talks to another daemon: start over with its state.
+    pub fn switched(&mut self, server: Option<Server>, now: Instant) {
+        self.server = server;
+        self.snapshot = Snapshot::default();
+        self.updated_at = None;
+        self.conn = Connection::new(now);
+        self.modal = None;
+        self.toast = None;
+        self.torrents.forget();
+        self.outgoing.clear();
+        self.sync_selections();
+    }
+
     pub fn on_tick(&mut self, now: Instant) {
         if self
             .toast
@@ -174,6 +223,7 @@ impl App {
         {
             self.toast = None;
         }
+        self.refresh_details(now);
     }
 
     pub fn on_reply(&mut self, to: ReplyTo, result: Result<Reply, ApiError>) {
@@ -215,6 +265,16 @@ impl App {
                 }
                 Err(error) => self.fail_modal(id, error),
             },
+            // Only a background look; the list says when something is wrong.
+            ReplyTo::Details => self.got_details(result.ok().flatten()),
+            ReplyTo::Preferences { id } => match result {
+                Ok(payload) => self.got_preferences(id, payload),
+                Err(error) => self.fail_modal(id, error),
+            },
+            ReplyTo::SavedPreference { id } => match result {
+                Ok(_) => self.saved_preference(id),
+                Err(error) => self.fail_modal(id, error),
+            },
             ReplyTo::Resolve { id, add } => {
                 if self.modal_id() != Some(id) {
                     return; // the dialog was closed while the link was probed
@@ -253,6 +313,10 @@ impl App {
 
     pub(super) fn quit(&mut self) {
         self.quitting = true;
+    }
+
+    pub(super) fn push(&mut self, outgoing: Outgoing) {
+        self.outgoing.push(outgoing);
     }
 
     pub(super) fn send(&mut self, request: Request, done: Option<String>) {
@@ -411,6 +475,11 @@ impl App {
                 .into_iter()
                 .chain(self.schedule_ranges().iter().map(|r| r.start.to_string()))
                 .collect(),
+            Tab::Torrents if self.uses_qbt() => self
+                .visible_torrents()
+                .iter()
+                .map(|torrent| torrent.hash.clone())
+                .collect(),
             Tab::Torrents => s.torrents.downloads.iter().map(|t| t.gid.clone()).collect(),
             Tab::Routing => s
                 .routing
@@ -463,7 +532,7 @@ fn added_message(payload: Option<&Payload>) -> Option<String> {
             Some(format!("Queued {} in {}", added.name, added.directory))
         }
         Payload::Added(added) => Some(format!("{} was already queued", added.name)),
-        Payload::Resolved(_) | Payload::Machines(_) => None,
+        _ => None,
     }
 }
 

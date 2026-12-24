@@ -65,6 +65,7 @@ impl App {
         match key.code {
             KeyCode::Char('q') => self.quit(),
             KeyCode::Char('?') => self.open(Modal::Help),
+            KeyCode::Char('M') => self.open_servers(),
             KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => self.tab = self.tab.cycle(1),
             KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => self.tab = self.tab.cycle(-1),
             KeyCode::Char(digit @ '1'..='7') => {
@@ -287,6 +288,10 @@ impl App {
     }
 
     fn torrents_key(&mut self, key: KeyEvent) {
+        if self.uses_qbt() {
+            self.qbt_key(key);
+            return;
+        }
         let torrents = &self.snapshot.torrents;
         match key.code {
             KeyCode::Char('m' | ' ') => {
@@ -307,6 +312,7 @@ impl App {
                 self.update(patch, done);
             }
             KeyCode::Enter | KeyCode::Char('e') => self.open_form(FormKind::TorrentStreaming),
+            KeyCode::Char('C') => self.open_form(FormKind::Qbittorrent),
             KeyCode::Char('a') => self.open_form(FormKind::AddLink),
             _ => {}
         }

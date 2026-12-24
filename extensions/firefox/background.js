@@ -135,12 +135,15 @@ async function runJob(job) {
   try {
     if (!remote) throw new Error("That AriaTUI remote no longer exists.");
     const { data } = await request(remote, "add_download", {
-      url: job.url,
+      url: job.torrentFile ? "" : job.url,
       filename: job.filename ?? undefined,
       batch: job.batch ?? undefined,
       directory: job.directory ?? undefined,
+      paused: job.paused || undefined,
+      torrent_file: job.torrentFile ?? undefined,
+      torrent: job.torrent ?? undefined,
     });
-    notify(`Queued ${data.name}`, `${remote.label} → ${data.directory}`, remote.base_url).catch(reportError);
+    notify(data.created ? `Queued ${data.name}` : `Already there: ${data.name}`, `${remote.label} → ${data.directory}`, `${remote.base_url}/${data.gid.startsWith("qbt:") ? "torrents" : "current"}`).catch(reportError);
   } catch (error) {
     reportError(error);
     const session = createSession({
@@ -174,7 +177,7 @@ async function quickSend(remote, fields) {
     ...fields,
     remoteId: remote.id,
     filename: torrent ? null : best.name,
-    batch: remote.default_batch,
+    batch: torrent ? null : remote.default_batch,
     directory: null,
   });
 }
@@ -208,7 +211,7 @@ browser.contextMenus.onClicked.addListener((info, tab) => {
 browser.notifications.onClicked.addListener((id) => {
   const target = notificationTargets.get(id);
   notificationTargets.delete(id);
-  if (target) void browser.tabs.create({ url: `${target}/current` });
+  if (target) void browser.tabs.create({ url: target });
 });
 
 browser.notifications.onClosed.addListener((id) => notificationTargets.delete(id));

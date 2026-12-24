@@ -1,6 +1,6 @@
 # AriaTUI for iPhone
 
-A remote for machines running AriaTUI: queue, history, speed limits and schedule, folder rules, torrents, alerts, and access. Links shared to it, and magnet links you tap, are downloaded by the machine you choose, never by the phone. It is SwiftUI with no dependencies, for iOS 15.2 and later.
+A remote for machines running AriaTUI: queue, qBittorrent's torrents and settings, history, speed limits and schedule, folder rules, alerts, and access. Links and `.torrent` files shared to it, and magnet links you tap, are downloaded by the machine you choose, never by the phone. It is SwiftUI with no dependencies, for iOS 15.2 and later.
 
 ## Install
 
@@ -17,6 +17,7 @@ Then pair a machine, as described in the [main README](../README.md#iphone-app).
 - `App/`: the app. `Session` holds the connection and state; `EventStream` follows `/api/events?delta=true`.
 - `Share/`: the share extension.
 - `App/SyncSchedule.swift` sets up schedule sync; the machines do it themselves.
+- `App/TorrentsTab.swift`, `TorrentDetailView.swift`, and `QbtSettings.swift` are the qBittorrent side.
 - `Shared/`: compiled into both: API client, models, saved devices, and the add form.
 
 The app works with daemons from before pairing and the delta stream existed. Add those by address; they use much more data, because they send their whole history every second.

@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Everything the add form collects, and the requests it turns into.
 @MainActor
@@ -7,6 +8,17 @@ final class AddModel: ObservableObject {
         case idle, checking
         case ready(ResolvedLink)
         case failed(APIError)
+    }
+
+    /// A .torrent file that was opened.
+    struct Opened: Equatable, Identifiable {
+        let id = UUID()
+        var fileName: String
+        var data = ""
+        var meta: TorrentMeta?
+        var error: String?
+
+        var isUsable: Bool { meta?.alreadyAdded == false }
     }
 
     enum Sending: Equatable {
@@ -25,6 +37,12 @@ final class AddModel: ObservableObject {
             // Folders belong to the machine they are on.
             folder = ""
             folders = []
+            qbt = nil
+            category = ""
+            tags = []
+            let files = opened
+            opened = []
+            Task { for file in files { await inspect(file) } }
         }
     }
     @Published var name = "" { didSet { nameIsEdited = name != suggestedName } }
@@ -43,8 +61,22 @@ final class AddModel: ObservableObject {
     @Published private(set) var destination: DestinationPreview?
     @Published private(set) var folders: [FoldersPreview.Folder] = []
     @Published private(set) var sending = Sending.idle
+    @Published private(set) var qbt: FoldersPreview.Qbt?
+    @Published var opened: [Opened] = []
+    /// The files of the one torrent being added, with a priority each.
+    @Published private(set) var files: [TorrentFile] = []
+    @Published private(set) var meta: TorrentMeta?
+    @Published private(set) var metaError: String?
+    @Published var category = ""
+    @Published var tags: Set<String> = []
+    @Published var sequential = false
+    @Published var choosesFiles = false
 
     private var suggestedName = ""
+    /// The link `check` is about.
+    private var checkedKey = ""
+    /// The link whose .torrent file is in `meta`.
+    private var readKey = ""
     private var nameIsEdited = false
     /// Sent with each link, so trying again after a lost reply can't add twice.
     private var keys: [String: String] = [:]
@@ -55,7 +87,12 @@ final class AddModel: ObservableObject {
         batch = device?.defaultBatch.map(String.init) ?? ""
     }
 
-    var links: [String] { Links.find(in: text) }
+    var links: [String] { opened.isEmpty ? Links.find(in: text) : [] }
+
+    var isTorrent: Bool { !opened.isEmpty || resolved?.isFile == false }
+    /// Whether what is being added goes to qBittorrent.
+    var toQbt: Bool { isTorrent && qbt?.takesTorrents == true }
+    var count: Int { opened.isEmpty ? links.count : opened.filter(\.isUsable).count }
 
     var resolved: ResolvedLink? {
         if case .ready(let link) = check { return link }
@@ -68,7 +105,12 @@ final class AddModel: ObservableObject {
 
     /// Sending doesn't wait for the preview: the daemon resolves links too.
     var canSend: Bool {
-        guard device != nil, !links.isEmpty, batchIsValid, sending != .busy else { return false }
+        guard device != nil, batchIsValid, sending != .busy else { return false }
+        if toQbt, qbt?.link != .connected { return false }
+        if !files.isEmpty, files.allSatisfy({ $0.priority == 0 }) { return false }
+        if !opened.isEmpty { return opened.contains(where: \.isUsable) }
+        if links.isEmpty || meta?.alreadyAdded == true { return false }
+        if toQbt { return true }
         if links.count == 1, case .failed(let error) = check, error.kind != .unreachable { return false }
         return destination?.error == nil && destination?.nameError == nil
     }
@@ -84,6 +126,9 @@ final class AddModel: ObservableObject {
             check = .idle
             return
         }
+        // Showing the form again starts this again, too.
+        if resolved != nil, checkedKey == linkKey { return }
+        let key = linkKey
         check = .checking
         do {
             // Let typing settle first.
@@ -97,7 +142,9 @@ final class AddModel: ObservableObject {
             let keepsName = nameIsEdited && !name.isEmpty
             suggestedName = resolved.candidates.first?.name ?? ""
             if !keepsName { name = suggestedName }
+            checkedKey = key
             check = .ready(resolved)
+            await readLinkedTorrent()
         } catch let error as APIError {
             check = .failed(error)
         } catch {}
@@ -123,6 +170,72 @@ final class AddModel: ObservableObject {
               let preview: FoldersPreview = try? await API(device: device).preview("directories")
         else { return }
         folders = preview.directories
+        qbt = preview.qbittorrent
+        await readLinkedTorrent()
+    }
+
+    /// A link to a .torrent file: read it, so its files can be chosen.
+    func readLinkedTorrent() async {
+        // Coming back from the file list checks the link again; the files chosen
+        // there must stay.
+        guard opened.isEmpty, meta == nil || readKey != linkKey else { return }
+        show(nil)
+        metaError = nil
+        let key = linkKey
+        guard let device = device, qbt?.takesTorrents == true, links.count == 1, resolved?.kind == "torrent" else { return }
+        do {
+            let meta: TorrentMeta = try await API(device: device).ask("inspect_torrent", ["url": links[0]])
+            guard key == linkKey else { return }
+            readKey = key
+            show(meta)
+        } catch let error as APIError {
+            metaError = error.message
+        } catch {}
+    }
+
+    private func show(_ meta: TorrentMeta?) {
+        self.meta = meta
+        files = (meta?.files ?? []).enumerated().map { TorrentFile(index: $0, path: $1.path, bytes: $1.bytes, progress: nil, priority: 1) }
+    }
+
+    func setPriority(_ indexes: [Int], _ priority: Int) {
+        for index in indexes where files.indices.contains(index) { files[index].priority = priority }
+    }
+
+    /// Take .torrent files from Files or another app.
+    func open(_ urls: [URL]) {
+        for url in urls {
+            let isScoped = url.startAccessingSecurityScopedResource()
+            defer { if isScoped { url.stopAccessingSecurityScopedResource() } }
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+            guard size < 32 << 20, let data = try? Data(contentsOf: url) else {
+                opened.append(Opened(fileName: url.lastPathComponent, error: "Couldn't be read"))
+                continue
+            }
+            let file = Opened(fileName: url.lastPathComponent, data: data.base64EncodedString())
+            Task { await inspect(file) }
+        }
+    }
+
+    func remove(_ file: Opened) {
+        opened.removeAll { $0.id == file.id }
+        show(opened.count == 1 ? opened[0].meta : nil)
+    }
+
+    private func inspect(_ file: Opened) async {
+        var file = file
+        file.error = nil
+        file.meta = nil
+        if let device = device {
+            do {
+                file.meta = try await API(device: device).ask("inspect_torrent", ["file": file.data])
+            } catch {
+                file.error = error.localizedDescription
+            }
+        }
+        if let hash = file.meta?.hash, opened.contains(where: { $0.meta?.hash == hash }) { return }
+        opened.append(file)
+        show(opened.count == 1 ? file.meta : nil)
     }
 
     // MARK: Sending
@@ -135,22 +248,32 @@ final class AddModel: ObservableObject {
         do {
             let options = try self.options()
             var last = ""
-            for link in links {
-                let key = keys[link] ?? UUID().uuidString
-                keys[link] = key
-                var params: [String: Any] = ["url": link, "paused": paused, "idempotency_key": key]
-                if let batch = Int(batch) { params["batch"] = batch }
+            let torrents = opened.filter(\.isUsable)
+            for job in torrents.map(\.data) + links {
+                let key = keys[job] ?? UUID().uuidString
+                keys[job] = key
+                var params: [String: Any] = [torrents.isEmpty ? "url" : "torrent_file": job, "paused": paused, "idempotency_key": key]
+                if isTorrent { params["torrent"] = torrentOptions }
+                if !isTorrent, let batch = Int(batch) { params["batch"] = batch }
                 if !folder.isEmpty { params["directory"] = folder }
-                if links.count == 1, resolved?.isFile != false, !name.isEmpty { params["filename"] = name }
-                if resolved?.isFile != false, !options.isEmpty { params["options"] = options }
+                if links.count == 1, !isTorrent, !name.isEmpty { params["filename"] = name }
+                if !isTorrent, !options.isEmpty { params["options"] = options }
                 last = try await API(device: device).add(params).name
                 added += 1
             }
             sending = .sent(added == 1 ? last : "\(added) downloads")
         } catch {
             let message = error.localizedDescription
-            sending = .failed(added > 0 ? "Added \(added) of \(links.count). \(message)" : message)
+            sending = .failed(added > 0 ? "Added \(added) of \(count). \(message)" : message)
         }
+    }
+
+    private var torrentOptions: [String: Any] {
+        var options: [String: Any] = ["sequential": sequential, "tags": Array(tags)]
+        if !category.isEmpty { options["category"] = category }
+        if resolved?.kind == "magnet" { options["choose_files"] = choosesFiles }
+        if files.contains(where: { $0.priority != 1 }) { options["file_priorities"] = files.map(\.priority) }
+        return options
     }
 
     /// The advanced fields as aria2 options, the way the CLI maps its flags.
@@ -192,29 +315,34 @@ struct AddForm: View {
     var editsLink = true
 
     @State private var showsOptions = false
+    @State private var importsFile = false
     @FocusState private var linkFocused: Bool
 
     var body: some View {
         Form {
-            if editsLink { linkSection } else { sharedLinkSection }
+            if !model.opened.isEmpty { openedSection } else if editsLink { linkSection } else { sharedLinkSection }
             fileSection
+            if model.toQbt { torrentSections }
             Section {
                 if devices.count > 1 { devicePicker }
                 folderRow
-                batchRow
+                if !model.isTorrent { batchRow }
             } footer: {
                 FieldFooter(
-                    text: model.destination?.exists == false ? "This folder will be created." : nil,
+                    text: !model.toQbt && model.destination?.exists == false ? "This folder will be created." : nil,
                     error: model.batchIsValid ? nil : "Batches go from 0 to 9999."
                 )
             }
             optionsSection
         }
         .safeAreaInset(edge: .bottom) { footer }
+        .fileImporter(isPresented: $importsFile, allowedContentTypes: [UTType(importedAs: "org.bittorrent.torrent")], allowsMultipleSelection: true) { result in
+            if case .success(let urls) = result { model.open(urls) }
+        }
         .task(id: model.linkKey) { await model.checkLink() }
         .task(id: model.destinationKey) { await model.checkDestination() }
         .task(id: model.device?.id) { await model.loadFolders() }
-        .onAppear { linkFocused = editsLink && model.text.isEmpty }
+        .onAppear { linkFocused = editsLink && model.text.isEmpty && model.opened.isEmpty }
     }
 
     // MARK: Link
@@ -236,6 +364,9 @@ struct AddForm: View {
                     .buttonStyle(.borderless)
                     .accessibilityLabel("Clear link")
                 }
+            }
+            if model.text.isEmpty {
+                Button { importsFile = true } label: { Label("Open a .torrent file", systemImage: "doc") }
             }
         } footer: {
             FieldFooter(text: "Separate several links with spaces to add them all.")
@@ -270,6 +401,92 @@ struct AddForm: View {
             }
             if model.links.count > 5 { Text("and \(model.links.count - 5) more").foregroundColor(.secondary) }
         }
+    }
+
+    // MARK: Torrents
+
+    private var openedSection: some View {
+        Section {
+            ForEach(model.opened) { file in
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(file.meta?.name ?? file.fileName).lineLimit(2).truncationMode(.middle)
+                    if let error = file.error {
+                        Text(error).font(.footnote).foregroundColor(.red)
+                    } else if let meta = file.meta {
+                        Text(meta.alreadyAdded ? "Already added" : "\(meta.files.count) files · \(Format.bytes(meta.total))")
+                            .font(.footnote).foregroundColor(meta.alreadyAdded ? .orange : .secondary)
+                    }
+                }
+                .swipeActions { Button("Leave out", role: .destructive) { model.remove(file) } }
+            }
+        } header: { Text(model.opened.count == 1 ? "Torrent" : "Torrents") }
+    }
+
+    @ViewBuilder private var torrentSections: some View {
+        if let qbt = model.qbt, qbt.link != .connected {
+            Section { Notice(text: qbt.error ?? "qBittorrent isn't connected.", tint: .orange) }
+        }
+        if model.meta?.alreadyAdded == true, model.opened.isEmpty {
+            Section { Notice(text: "qBittorrent already has this torrent.", tint: .orange) }
+        }
+        if let error = model.metaError { Section { Notice(text: error) } }
+        if !model.files.isEmpty, model.meta?.alreadyAdded == false {
+            Section {
+                NavigationLink {
+                    List {
+                        Section {
+                            FileTreeRows(files: model.files, setPriority: model.setPriority)
+                        } header: {
+                            HStack {
+                                Text(chosen)
+                                Spacer()
+                                FilePicks(files: model.files, setPriority: model.setPriority)
+                            }
+                        }
+                    }
+                    .navigationTitle("Files")
+                    .navigationBarTitleDisplayMode(.inline)
+                } label: {
+                    HStack {
+                        Text("Files")
+                        Spacer()
+                        Text(chosen).foregroundColor(.secondary).monospacedDigit()
+                    }
+                }
+            }
+        }
+        Section {
+            if let qbt = model.qbt, !qbt.categories.isEmpty {
+                MenuRow(selection: $model.category) {
+                    Text("None").tag("")
+                    ForEach(qbt.categories, id: \.name) { Text($0.name).tag($0.name) }
+                } title: { Text("Category") }
+            }
+            if let qbt = model.qbt, !qbt.tags.isEmpty {
+                HStack {
+                    Text("Tags")
+                    Spacer()
+                    Menu {
+                        ForEach(qbt.tags, id: \.self) { tag in
+                            Button { if model.tags.remove(tag) == nil { model.tags.insert(tag) } } label: {
+                                if model.tags.contains(tag) { Label(tag, systemImage: "checkmark") } else { Text(tag) }
+                            }
+                        }
+                    } label: {
+                        Text(model.tags.isEmpty ? "None" : model.tags.sorted().joined(separator: ", ")).lineLimit(1)
+                    }
+                }
+            }
+            if model.resolved?.kind == "magnet" { Toggle("Stop to choose files", isOn: $model.choosesFiles).tint(.flow) }
+            Toggle("Download in order", isOn: $model.sequential).tint(.flow)
+        } footer: {
+            Text(model.qbt?.vpn.map { "Goes to qBittorrent, through the VPN on \($0)." } ?? "Goes to qBittorrent.")
+        }
+    }
+
+    private var chosen: String {
+        let chosen = model.files.filter { $0.priority != 0 }
+        return "\(chosen.count) of \(model.files.count) · \(Format.bytes(chosen.reduce(0) { $0 + $1.bytes }))"
     }
 
     // MARK: File
@@ -339,14 +556,18 @@ struct AddForm: View {
             HStack(spacing: 16) {
                 Text("Folder")
                 Spacer(minLength: 0)
-                Text(folderText).foregroundColor(model.destination?.error == nil ? .secondary : .red)
+                Text(folderText).foregroundColor(model.toQbt || model.destination?.error == nil ? .secondary : .red)
                     .lineLimit(1).truncationMode(.head)
             }
         }
     }
 
     private var folderText: String {
-        model.destination?.error ?? model.destination?.directory ?? (model.folder.isEmpty ? "Automatic" : model.folder)
+        if model.toQbt {
+            let category = model.qbt?.categories.first { $0.name == model.category }?.folder ?? ""
+            return !model.folder.isEmpty ? model.folder : !category.isEmpty ? category : model.qbt?.defaultFolder ?? "Automatic"
+        }
+        return model.destination?.error ?? model.destination?.directory ?? (model.folder.isEmpty ? "Automatic" : model.folder)
     }
 
     private var batchRow: some View {
@@ -364,7 +585,7 @@ struct AddForm: View {
         Section {
             DisclosureGroup("More options", isExpanded: $showsOptions) {
                 Toggle("Add paused", isOn: $model.paused).tint(.flow)
-                if model.resolved?.isFile != false {
+                if !model.isTorrent {
                     MenuRow(selection: $model.connections) {
                         Text("Automatic").tag(0)
                         ForEach([1, 2, 4, 8, 16], id: \.self) { Text("\($0)").tag($0) }
@@ -387,7 +608,7 @@ struct AddForm: View {
                 if model.sending == .busy {
                     ProgressView().tint(Color(.systemBackground))
                 } else {
-                    Text(model.links.count > 1 ? "Download \(model.links.count) files" : "Download")
+                    Text(model.count > 1 ? "Download \(model.count) \(model.isTorrent ? "torrents" : "files")" : "Download")
                 }
             }
             .buttonStyle(PrimaryButtonStyle())

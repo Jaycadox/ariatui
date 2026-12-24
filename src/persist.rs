@@ -3,6 +3,7 @@
 use std::{
     fs,
     io::Write,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -13,13 +14,24 @@ use tracing::warn;
 /// Replace `path` with `bytes` atomically: write a sibling temp file, flush
 /// it to disk, then rename it over the original.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_with(path, bytes, false)
+}
+
+fn write_with(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .wrap_err_with(|| format!("failed to create {}", parent.display()))?;
     }
     let tmp = temp_path(path);
-    let mut file =
-        fs::File::create(&tmp).wrap_err_with(|| format!("failed to write {}", tmp.display()))?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    if private {
+        // Never readable by others, not even for a moment.
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&tmp)
+        .wrap_err_with(|| format!("failed to write {}", tmp.display()))?;
     file.write_all(bytes)
         .and_then(|()| file.sync_all())
         .wrap_err_with(|| format!("failed to write {}", tmp.display()))?;
@@ -28,6 +40,11 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 
 pub fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     write_atomic(path, &serde_json::to_vec_pretty(value)?)
+}
+
+/// Like [`save_json`], for files that hold secrets.
+pub fn save_private_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    write_with(path, &serde_json::to_vec_pretty(value)?, true)
 }
 
 /// Load a JSON state file. A missing file is the default; a corrupt one is
@@ -144,6 +161,17 @@ mod tests {
         save_json(&path, &std::collections::HashMap::from([("a", 1)])).unwrap();
         let value: std::collections::HashMap<String, u32> = load_json(&path);
         assert_eq!(value["a"], 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn secrets_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ariatui-private-{}", std::process::id()));
+        let path = dir.join("secret.json");
+        save_private_json(&path, &1).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

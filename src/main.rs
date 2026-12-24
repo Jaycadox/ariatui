@@ -12,8 +12,10 @@ mod links;
 mod list_view;
 mod paths;
 mod persist;
+mod qbt;
 mod routing;
 mod schedule;
+mod servers;
 mod speed;
 mod state;
 mod torrent_engine;
@@ -74,10 +76,15 @@ async fn main() -> Result<()> {
         Commands::Daemon => daemon::run(app).await,
         Commands::Ui => {
             let app = Arc::new(app);
-            if cli.command.is_none() && !bootstrap::prepare(&app).await? {
-                return Ok(());
-            }
-            tui::run(app).await
+            let server = match &cli.server {
+                Some(input) => Some(control::find_server(&app.paths, input).await?),
+                // Only this machine's own daemon may need starting.
+                None if cli.command.is_none() && !bootstrap::prepare(&app).await? => {
+                    return Ok(());
+                }
+                None => None,
+            };
+            tui::run(app, server).await
         }
         Commands::Service { command } => {
             let scope = |system: bool| if system { Scope::System } else { Scope::User };

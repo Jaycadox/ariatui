@@ -71,6 +71,12 @@ pub fn is_torrent_name(value: &str) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("torrent"))
 }
 
+/// A `.torrent` file on this machine rather than a link.
+pub fn is_torrent_path(input: &str) -> bool {
+    let input = input.trim();
+    !input.contains("://") && !input.starts_with("magnet:") && is_torrent_name(input)
+}
+
 pub fn is_torrent_content_type(value: &str) -> bool {
     let value = value.to_ascii_lowercase();
     value.contains("application/x-bittorrent") || value.contains("application/x-torrent")

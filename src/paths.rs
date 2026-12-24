@@ -24,6 +24,10 @@ pub struct AppPaths {
     pub aria2_session_file: PathBuf,
     pub retry_state_file: PathBuf,
     pub queue_state_file: PathBuf,
+    /// How to reach qBittorrent, with its password. Private to the user.
+    pub qbittorrent_file: PathBuf,
+    /// Other servers the TUI and CLI manage from here.
+    pub servers_file: PathBuf,
     pub user_service_file: PathBuf,
     pub system_service_file: PathBuf,
 }
@@ -69,6 +73,8 @@ impl AppPaths {
             aria2_session_file: state_dir.join("aria2.session"),
             retry_state_file: state_dir.join("retry-state.json"),
             queue_state_file: state_dir.join("queue-state.json"),
+            qbittorrent_file: state_dir.join("qbittorrent.json"),
+            servers_file: state_dir.join("servers.json"),
             user_service_file,
             system_service_file: PathBuf::from("/etc/systemd/system/ariatui-daemon.service"),
             config_dir,

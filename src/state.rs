@@ -12,6 +12,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use crate::{
     api::{ApiError, ScheduleSource, SettingsPatch, SharedSchedule},
     persist,
+    qbt::model::TorrentsTo,
     routing::{self, RoutingRule},
     units, web,
     webhook::{self, PingMode},
@@ -194,6 +195,11 @@ pub struct Settings {
     pub torrent_streaming_mode: TorrentStreamingMode,
     pub torrent_head_size_mib: u32,
     pub torrent_tail_size_mib: u32,
+    /// Look for qBittorrent and work with it.
+    pub qbittorrent_enabled: bool,
+    pub qbittorrent_torrents_to: TorrentsTo,
+    /// Let the limit and schedule cover qBittorrent too.
+    pub qbittorrent_sync_speed: bool,
     /// The machine whose schedule this one follows.
     pub schedule_source: Option<ScheduleSource>,
 }
@@ -224,6 +230,9 @@ impl Default for Settings {
             torrent_head_size_mib: 32,
             torrent_tail_size_mib: 4,
             schedule_source: None,
+            qbittorrent_enabled: true,
+            qbittorrent_torrents_to: TorrentsTo::Automatic,
+            qbittorrent_sync_speed: true,
         }
     }
 }
@@ -369,6 +378,17 @@ impl Settings {
             }
             if let Some(hosts) = web.allowed_hosts {
                 next.web_ui_allowed_hosts = clean_list(hosts);
+            }
+        }
+        if let Some(qbt) = patch.qbittorrent {
+            if let Some(enabled) = qbt.enabled {
+                next.qbittorrent_enabled = enabled;
+            }
+            if let Some(to) = qbt.torrents_to {
+                next.qbittorrent_torrents_to = to;
+            }
+            if let Some(sync) = qbt.sync_speed {
+                next.qbittorrent_sync_speed = sync;
             }
         }
         if let Some(behavior) = patch.remembered_cancel_behavior {

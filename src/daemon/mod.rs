@@ -3,7 +3,7 @@
 
 mod aria2;
 mod engine;
-mod fleet;
+pub mod fleet;
 pub mod lock;
 mod notify;
 mod probe;
@@ -14,6 +14,7 @@ pub mod service;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use color_eyre::eyre::{Context, Result};
 use tokio::{
     signal::unix::{SignalKind, signal},
@@ -26,9 +27,12 @@ use self::{
     fleet::{Fleet, ScheduleChange},
 };
 use crate::{
-    api::{ApiError, Payload, Request, ResolvedUrl, Snapshot},
+    api::{
+        AddDownload, ApiError, ExportedTorrent, LinkKind, Payload, Request, ResolvedUrl, Snapshot,
+    },
     config::AppConfig,
     paths::AppPaths,
+    qbt::{self, Qbt, model::TorrentAction},
     state::Settings,
     web::{self, WebRuntime},
     webhook::Webhook,
@@ -51,6 +55,7 @@ pub struct DaemonHandle {
     prober: probe::Prober,
     network: Arc<Notify>,
     fleet: Fleet,
+    qbt: Qbt,
 }
 
 impl DaemonHandle {
@@ -87,8 +92,62 @@ impl DaemonHandle {
             Request::StopScheduleSync => {
                 return self.change_schedule(ScheduleChange::Stop).await;
             }
-            Request::AddDownload(add) if crate::links::is_http(&add.url) => {
-                Some(self.resolve(&add.url).await?)
+            Request::AddDownload(add) => return self.add(add.clone()).await,
+            Request::Pause { gid, .. } | Request::Resume { gid } | Request::Cancel { gid, .. }
+                if let Some(hash) = qbt::model::hash_of(gid) =>
+            {
+                let action = match &request {
+                    Request::Pause { .. } => TorrentAction::Stop,
+                    Request::Cancel { delete_files, .. } => TorrentAction::Delete {
+                        delete_files: *delete_files,
+                    },
+                    _ => TorrentAction::Start,
+                };
+                return self.qbt.act(&[hash.into()], &action).await.map(|()| None);
+            }
+            Request::Torrents { hashes, action } => {
+                return self.qbt.act(hashes, action).await.map(|()| None);
+            }
+            Request::TorrentLabels(change) => {
+                return self.qbt.change_labels(change).await.map(|()| None);
+            }
+            Request::AlternativeLimits { enabled } => {
+                return self.qbt.alternative_limits(*enabled).await.map(|()| None);
+            }
+            Request::ConnectQbittorrent(login) => {
+                return self.qbt.sign_in(login.clone()).await.map(|()| None);
+            }
+            Request::ForgetQbittorrent => {
+                self.qbt.forget().await;
+                return Ok(None);
+            }
+            Request::InspectTorrent { url, file } => {
+                let bytes = match file {
+                    Some(file) => decode_file(file)?,
+                    None => self.prober.torrent(url).await?,
+                };
+                let meta = self.qbt.inspect(&bytes).await?;
+                return Ok(Some(Payload::TorrentMeta(meta)));
+            }
+            Request::TorrentDetails { hash } => {
+                let details = self.qbt.details(hash).await?;
+                return Ok(Some(Payload::TorrentDetails(details)));
+            }
+            Request::ExportTorrent { hash } => {
+                let file = self.qbt.export(hash).await?;
+                let view = self.qbt.view();
+                let name = view.find(hash).map_or(hash.as_str(), |t| t.name.as_str());
+                return Ok(Some(Payload::TorrentFile(ExportedTorrent {
+                    name: format!("{name}.torrent"),
+                    file: BASE64.encode(file),
+                })));
+            }
+            Request::TorrentPreferences => {
+                let groups = self.qbt.preferences().await?;
+                return Ok(Some(Payload::TorrentPreferences(groups)));
+            }
+            Request::SetTorrentPreferences { values } => {
+                return self.qbt.set_preferences(values).await.map(|()| None);
             }
             _ => None,
         };
@@ -98,6 +157,56 @@ impl DaemonHandle {
             reply,
         })
         .await
+    }
+
+    /// Queue a link or a `.torrent` file with whichever engine should have it.
+    async fn add(&self, mut add: AddDownload) -> Result<Option<Payload>, ApiError> {
+        let mut file = add
+            .torrent_file
+            .take()
+            .map(|file| decode_file(&file))
+            .transpose()?;
+        let mut resolved = None;
+        if file.is_none() && crate::links::is_http(&add.url) {
+            resolved = Some(self.resolve(&add.url).await?);
+        }
+        let kind = match &resolved {
+            Some(resolved) => resolved.kind,
+            None if file.is_some() => LinkKind::Torrent,
+            None if add.url.trim_start().starts_with("magnet:") => LinkKind::Magnet,
+            None => LinkKind::File,
+        };
+        if kind == LinkKind::File || !self.qbt.takes(add.torrent.to).await {
+            if let Some(bytes) = file {
+                let bytes_ok = qbt::parse_torrent(&bytes).map(|_| bytes)?;
+                return self
+                    .add_torrent_file(bytes_ok, add.directory, Some(add.torrent.sequential))
+                    .await;
+            }
+            return self
+                .call(|reply| Command::Request {
+                    request: Request::AddDownload(add),
+                    resolved,
+                    reply,
+                })
+                .await;
+        }
+        // A batch only orders AriaTUI's own downloads, so it is left out.
+        if !add.options.is_empty() {
+            return Err(ApiError::invalid(
+                "aria2 options don't apply to torrents in qBittorrent",
+            ));
+        }
+        if kind == LinkKind::Torrent && file.is_none() {
+            file = Some(self.prober.torrent(&add.url).await?);
+        }
+        let added = self.qbt.add(&add, file).await?;
+        info!("added {} to qBittorrent", added.name);
+        Ok(Some(Payload::Added(added)))
+    }
+
+    pub fn qbt(&self) -> &Qbt {
+        &self.qbt
     }
 
     /// Add a `.torrent` file's contents (the qBittorrent API uploads these).
@@ -175,6 +284,14 @@ impl DaemonHandle {
     }
 }
 
+fn decode_file(file: &str) -> Result<Vec<u8>, ApiError> {
+    BASE64
+        .decode(file.trim())
+        .ok()
+        .filter(|bytes| bytes.len() <= qbt::MAX_TORRENT_BYTES)
+        .ok_or_else(|| ApiError::invalid("that isn't a .torrent file"))
+}
+
 pub async fn run(app: AppContext) -> Result<()> {
     let app = Arc::new(app);
     app.paths.ensure_dirs()?;
@@ -193,8 +310,9 @@ pub async fn run(app: AppContext) -> Result<()> {
     let settings = Settings::load_or_create(&app.paths.state_file)?;
     let listener = server::bind(&app.paths.socket_path)?;
 
+    let qbt = Qbt::new(&app.paths.qbittorrent_file);
     let (web_tx, web_rx) = watch::channel(WebRuntime::default());
-    let (engine, snapshots) = Engine::new(app.clone(), settings, web_rx)
+    let (engine, snapshots) = Engine::new(app.clone(), settings, web_rx, qbt.clone())
         .await
         .wrap_err("failed to start the download engine")?;
     let (commands, receiver) = mpsc::channel(64);
@@ -206,9 +324,11 @@ pub async fn run(app: AppContext) -> Result<()> {
         snapshots,
         network: Arc::default(),
         fleet: Fleet::new(),
+        qbt: qbt.clone(),
     };
     let engine_task = tokio::spawn(engine.run(receiver));
     let follow_task = tokio::spawn(fleet::follow(handle.clone()));
+    let qbt_task = tokio::spawn(qbt.clone().run());
     info!("daemon listening on {}", app.paths.socket_path.display());
 
     let mut terminate = signal(SignalKind::terminate())?;
@@ -221,6 +341,13 @@ pub async fn run(app: AppContext) -> Result<()> {
     };
 
     follow_task.abort();
+    qbt_task.abort();
+    if tokio::time::timeout(Duration::from_secs(3), qbt.release())
+        .await
+        .is_err()
+    {
+        warn!("could not give qBittorrent its own limits back in time");
+    }
     let (done, stopped) = oneshot::channel();
     if handle
         .commands
